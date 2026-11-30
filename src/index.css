@@ -1,0 +1,162 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #FAF9F6;
+  --bg-sidebar: #F2F0EA;
+  --bg-elevated: #FFFFFF;
+  --border-subtle: #E4E1D8;
+  --ink-primary: #1C1B18;
+  --ink-muted: #6E6B63;
+}
+
+.dark {
+  --bg-canvas: #141416;
+  --bg-sidebar: #1C1C1F;
+  --bg-elevated: #232327;
+  --border-subtle: #2E2E33;
+  --ink-primary: #E6E4DD;
+  --ink-muted: #949188;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Electron frameless titlebar drag regions */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Subtle editorial scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(110, 107, 99, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(110, 107, 99, 0.45);
+}
+
+/* TipTap / ProseMirror Book Typography */
+.book-editor .ProseMirror {
+  outline: none;
+  font-family: 'Newsreader', 'Literata', 'Charter', Georgia, serif;
+  font-size: 17.5px;
+  line-height: 1.68;
+  color: var(--ink-primary);
+}
+
+.book-editor .ProseMirror p {
+  margin-bottom: 1.1em;
+}
+
+.book-editor .ProseMirror h1 {
+  font-size: 1.9em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin-bottom: 0.7em;
+  line-height: 1.2;
+}
+
+.book-editor .ProseMirror h2 {
+  font-size: 1.4em;
+  font-weight: 600;
+  margin-top: 1.4em;
+  margin-bottom: 0.6em;
+}
+
+.book-editor .ProseMirror h3 {
+  font-size: 1.15em;
+  font-weight: 600;
+  margin-top: 1.2em;
+  margin-bottom: 0.5em;
+}
+
+.book-editor .ProseMirror blockquote {
+  border-left: 2px solid var(--border-subtle);
+  padding-left: 1.1em;
+  margin: 1.2em 0;
+  font-style: italic;
+  color: var(--ink-muted);
+}
+
+.book-editor .ProseMirror hr {
+  border: none;
+  text-align: center;
+  margin: 2em 0;
+}
+
+.book-editor .ProseMirror hr::after {
+  content: '*   *   *';
+  letter-spacing: 0.35em;
+  color: var(--ink-muted);
+  font-size: 0.9em;
+}
+
+/* Typeset Book Preview Mode */
+.book-editor.typeset-mode .ProseMirror p {
+  text-align: justify;
+  text-indent: 1.5em;
+  margin-bottom: 0.25em;
+}
+
+.book-editor.typeset-mode .ProseMirror p:first-of-type {
+  text-indent: 0;
+}
+
+.book-editor.typeset-mode .ProseMirror.drop-cap-active p:first-of-type::first-letter {
+  float: left;
+  font-size: 3.4em;
+  line-height: 0.85;
+  padding-right: 0.1em;
+  padding-top: 0.05em;
+  font-weight: 600;
+}
+
+/* Quiet @Entity Mention */
+.entity-mention {
+  cursor: pointer;
+  border-bottom: 1px dotted transparent;
+  transition: border-color 120ms ease;
+}
+
+.entity-mention:hover {
+  border-bottom-color: var(--ink-muted);
+}
+
+@keyframes citationFlash {
+  0% {
+    background-color: rgba(217, 119, 6, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.citation-flash {
+  animation: citationFlash 1.8s ease-out;
+  border-radius: 3px;
+}
