@@ -1,0 +1,199 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.hashParagraphText = hashParagraphText;
+exports.extractParagraphsFromHtml = extractParagraphsFromHtml;
+exports.syncSceneParagraphs = syncSceneParagraphs;
+exports.deleteParagraphWithCascade = deleteParagraphWithCascade;
+exports.diffAndSyncSceneParagraphs = diffAndSyncSceneParagraphs;
+const crypto_1 = __importDefault(require("crypto"));
+const issues_1 = require("./issues");
+function hashParagraphText(text) {
+    return crypto_1.default.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+}
+function decodeBasicEntities(str) {
+    return str
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'");
+}
+function extractParagraphsFromHtml(html) {
+    if (!html)
+        return [];
+    const blocks = [];
+    const blockRegex = /<(p|h1|h2|h3|blockquote)([^>]*)>([\s\S]*?)<\/\1>/gi;
+    let match;
+    while ((match = blockRegex.exec(html)) !== null) {
+        const attrs = match[2] || '';
+        const pidMatch = attrs.match(/\bdata-pid=["']([^"']+)["']/i);
+        const plain = decodeBasicEntities(match[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+        if (plain.length > 0) {
+            blocks.push({ pid: pidMatch?.[1], text: plain });
+        }
+    }
+    if (blocks.length === 0) {
+        const fallback = decodeBasicEntities(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+        if (fallback.length > 0) {
+            blocks.push({ text: fallback });
+        }
+    }
+    return blocks.map((b, i) => ({
+        pid: b.pid,
+        idx: i + 1,
+        text: b.text,
+        textHash: hashParagraphText(b.text),
+    }));
+}
+/**
+ * Syncs paragraphs for a scene while preserving stable paragraph IDs when
+ * paragraph text or position matches existing rows. Must be called inside a transaction.
+ */
+function syncSceneParagraphs(db, sceneId, contentHtml) {
+    const existing = db
+        .prepare('SELECT id, scene_id, idx, text, text_hash, analyzed_hash, status FROM paragraphs WHERE scene_id = ? ORDER BY idx ASC')
+        .all(sceneId);
+    const parsed = extractParagraphsFromHtml(contentHtml);
+    const usedIds = new Set();
+    const existingByHash = new Map();
+    for (const row of existing) {
+        const list = existingByHash.get(row.text_hash) || [];
+        list.push(row);
+        existingByHash.set(row.text_hash, list);
+    }
+    const nextRows = parsed.map((p) => {
+        // 1. Prefer explicit data-pid from editor HTML if available
+        if (p.pid && !usedIds.has(p.pid)) {
+            const matchedByPid = existing.find((r) => r.id === p.pid);
+            usedIds.add(p.pid);
+            const unchanged = Boolean(matchedByPid && matchedByPid.text_hash === p.textHash);
+            return {
+                id: p.pid,
+                scene_id: sceneId,
+                idx: p.idx,
+                text: p.text,
+                text_hash: p.textHash,
+                analyzed_hash: unchanged ? matchedByPid.analyzed_hash : null,
+                status: unchanged ? matchedByPid.status : 'pending',
+            };
+        }
+        // 2. Try matching unchanged text hash
+        const sameHashList = existingByHash.get(p.textHash);
+        let matched;
+        if (sameHashList && sameHashList.length > 0) {
+            matched = sameHashList.find((r) => !usedIds.has(r.id));
+        }
+        // 3. Otherwise try keeping stable ID at same index if unused
+        if (!matched) {
+            const sameIdx = existing.find((r) => r.idx === p.idx && !usedIds.has(r.id));
+            if (sameIdx) {
+                matched = sameIdx;
+            }
+        }
+        const stableId = matched ? matched.id : `${sceneId}:p:${p.idx}:${crypto_1.default.randomUUID().slice(0, 6)}`;
+        usedIds.add(stableId);
+        const unchanged = matched && matched.text_hash === p.textHash;
+        return {
+            id: stableId,
+            scene_id: sceneId,
+            idx: p.idx,
+            text: p.text,
+            text_hash: p.textHash,
+            analyzed_hash: unchanged ? matched.analyzed_hash : null,
+            status: unchanged ? matched.status : 'pending',
+        };
+    });
+    // Delete stale paragraphs removed from scene (with cascade)
+    for (const oldRow of existing) {
+        if (!usedIds.has(oldRow.id)) {
+            deleteParagraphWithCascade(db, oldRow.id);
+        }
+    }
+    const upsertStmt = db.prepare(`
+    INSERT INTO paragraphs (id, scene_id, idx, text, text_hash, analyzed_hash, status)
+    VALUES (@id, @scene_id, @idx, @text, @text_hash, @analyzed_hash, @status)
+    ON CONFLICT(id) DO UPDATE SET
+      idx = excluded.idx,
+      text = excluded.text,
+      text_hash = excluded.text_hash,
+      analyzed_hash = excluded.analyzed_hash,
+      status = excluded.status
+  `);
+    for (const row of nextRows) {
+        upsertStmt.run(row);
+    }
+    return nextRows;
+}
+/**
+ * Deletes a paragraph and cascades its linked facts, issues, events, and relationships.
+ * Must be called inside a transaction.
+ */
+function deleteParagraphWithCascade(db, paragraphId) {
+    const factRows = db
+        .prepare('SELECT id FROM facts WHERE paragraph_id = ?')
+        .all(paragraphId);
+    if (factRows.length > 0) {
+        const deleteIssueByFact = db.prepare('DELETE FROM issues WHERE fact_a_id = ? OR fact_b_id = ?');
+        for (const f of factRows) {
+            deleteIssueByFact.run(f.id, f.id);
+        }
+    }
+    db.prepare('DELETE FROM facts WHERE paragraph_id = ?').run(paragraphId);
+    db.prepare('DELETE FROM state_changes WHERE paragraph_id = ?').run(paragraphId);
+    db.prepare('DELETE FROM events WHERE paragraph_id = ?').run(paragraphId);
+    db.prepare('DELETE FROM relationships WHERE paragraph_id = ?').run(paragraphId);
+    db.prepare('DELETE FROM paragraphs WHERE id = ?').run(paragraphId);
+}
+/**
+ * Diffs incoming editor paragraphs (with stable `pid`) against stored rows for `sceneId`.
+ * Upserts new/changed paragraphs, cascades deletions for removed paragraphs, and returns
+ * only paragraphs whose `text_hash` changed (or were newly created).
+ */
+function diffAndSyncSceneParagraphs(db, sceneId, incoming) {
+    const existing = db
+        .prepare('SELECT id, scene_id, idx, text, text_hash, analyzed_hash, status FROM paragraphs WHERE scene_id = ? ORDER BY idx ASC')
+        .all(sceneId);
+    const existingById = new Map(existing.map((r) => [r.id, r]));
+    const incomingIds = new Set(incoming.map((p) => p.pid));
+    const removedIds = [];
+    for (const oldRow of existing) {
+        if (!incomingIds.has(oldRow.id)) {
+            deleteParagraphWithCascade(db, oldRow.id);
+            removedIds.push(oldRow.id);
+        }
+    }
+    const upsertStmt = db.prepare(`
+    INSERT INTO paragraphs (id, scene_id, idx, text, text_hash, analyzed_hash, status)
+    VALUES (@id, @scene_id, @idx, @text, @text_hash, @analyzed_hash, @status)
+    ON CONFLICT(id) DO UPDATE SET
+      idx = excluded.idx,
+      text = excluded.text,
+      text_hash = excluded.text_hash,
+      analyzed_hash = excluded.analyzed_hash,
+      status = excluded.status
+  `);
+    const changed = [];
+    for (const item of incoming) {
+        const textHash = hashParagraphText(item.text);
+        const prev = existingById.get(item.pid);
+        const isChanged = !prev || prev.text_hash !== textHash;
+        upsertStmt.run({
+            id: item.pid,
+            scene_id: sceneId,
+            idx: item.idx,
+            text: item.text,
+            text_hash: textHash,
+            analyzed_hash: isChanged ? prev?.analyzed_hash ?? null : prev.analyzed_hash,
+            status: isChanged ? 'pending' : prev.status,
+        });
+        if (isChanged) {
+            (0, issues_1.autoCloseVanishedIssuesForParagraph)(db, item.pid, [], [], item.text);
+            changed.push({ pid: item.pid, idx: item.idx, textHash });
+        }
+    }
+    return { changed, removedIds };
+}

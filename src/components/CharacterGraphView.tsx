@@ -1,7 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, List, Move, Network, Search } from 'lucide-react';
+import { factsBridge } from '@/services/factsBridge';
+import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { useStudioStore } from '@/store/useStudioStore';
-import type { RelationshipCategory } from '@/types/studio';
+import type {
+  DerivedRelationshipGraph,
+  RelationshipCategory,
+} from '@/types/studio';
 
 type ViewMode = 'graph' | 'list';
 type GraphLayoutMode = 'freeform' | 'centered';
@@ -19,10 +24,14 @@ const CARD_H = 68;
 
 export const CharacterGraphView: React.FC = () => {
   const {
+    currentBookId,
     entities,
     relationships,
+    scenes,
+    conflicts,
     scrubChapter,
     totalChapters,
+    projectDeltaNonce,
     setScrubChapter,
     openEntityDossier,
     selectedDossierEntityId,
@@ -61,7 +70,73 @@ export const CharacterGraphView: React.FC = () => {
     [entities]
   );
 
+  const [dbStatusByChar, setDbStatusByChar] = useState<Record<string, string>>({});
+  const [derivedGraph, setDerivedGraph] = useState<DerivedRelationshipGraph | null>(null);
+
+  const upToStoryTime = useMemo(() => {
+    const times = Object.values(scenes)
+      .filter(
+        (s) => s.chapterNumber <= scrubChapter && s.timeMode !== 'flashforward'
+      )
+      .map((s) => s.storyTime ?? s.chapterNumber * 1000 + s.sequenceIndex);
+    return Math.max(scrubChapter * 1000 + 999, ...times);
+  }, [scenes, scrubChapter]);
+
+  useEffect(() => {
+    if (!currentBookId || characters.length === 0) {
+      setDerivedGraph(null);
+      return;
+    }
+
+    let cancelled = false;
+    timelineGraphBridge
+      .getDerivedGraph(currentBookId, upToStoryTime)
+      .then((res) => {
+        if (!cancelled) setDerivedGraph(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDerivedGraph(null);
+      });
+
+    Promise.all(
+      characters.map(async (c) => {
+        const snap = await factsBridge.getStateAt(
+          currentBookId,
+          c.id,
+          upToStoryTime
+        );
+        const st = snap?.attributes['status']?.valueNorm;
+        return [c.id, st] as const;
+      })
+    )
+      .then((entries) => {
+        if (cancelled) return;
+        const map: Record<string, string> = {};
+        for (const [id, st] of entries) {
+          if (st) map[id] = st;
+        }
+        setDbStatusByChar(map);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBookId, characters, upToStoryTime, projectDeltaNonce, conflicts, relationships]);
+
+  const derivedNodeById = useMemo(() => {
+    const map = new Map<string, DerivedRelationshipGraph['nodes'][number]>();
+    if (derivedGraph) {
+      for (const n of derivedGraph.nodes) map.set(n.id, n);
+    }
+    return map;
+  }, [derivedGraph]);
+
   const getStatusAtChapter = (entityId: string, ch: number) => {
+    const derived = derivedNodeById.get(entityId)?.status;
+    if (derived) return derived;
+    const dbSt = dbStatusByChar[entityId];
+    if (dbSt) return dbSt;
     const ent = entities[entityId];
     if (!ent) return 'alive';
     const keys = Object.keys(ent.statusByChapter)
@@ -72,6 +147,32 @@ export const CharacterGraphView: React.FC = () => {
   };
 
   const activeEdges = useMemo(() => {
+    if (derivedGraph) {
+      return derivedGraph.edges.map((e) => {
+        const catClass =
+          EDGE_STROKE_CLASS[e.type as RelationshipCategory] || 'stroke-border';
+        return {
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          label: e.label,
+          directed: e.directed,
+          activeFromChapter: e.activeFromChapter,
+          brokenAtChapter: e.brokenAtChapter,
+          isBroken: e.isBroken,
+          isDashed: Boolean(e.isSecret && !e.isRevealed),
+          strength: e.strength,
+          coOccurrenceCount: e.coOccurrenceCount,
+          hasOpenIssue: e.hasOpenIssue,
+          strokeClass: e.hasOpenIssue
+            ? 'stroke-danger'
+            : e.isBroken
+              ? 'stroke-danger/80'
+              : catClass,
+        };
+      });
+    }
+
     const charSet = new Set(characters.map((c) => c.id));
     return relationships
       .filter(
@@ -87,14 +188,18 @@ export const CharacterGraphView: React.FC = () => {
           rel.revealedAtChapter !== undefined && scrubChapter >= rel.revealedAtChapter;
         return {
           ...rel,
+          directed: true,
           isBroken,
           isDashed: Boolean(rel.isSecret && !isRevealed),
+          strength: 1,
+          coOccurrenceCount: 0,
+          hasOpenIssue: false,
           strokeClass: isBroken
             ? 'stroke-danger/80'
             : EDGE_STROKE_CLASS[rel.category] || 'stroke-border',
         };
       });
-  }, [relationships, characters, scrubChapter]);
+  }, [derivedGraph, relationships, characters, scrubChapter]);
 
   const nodePositions = useMemo(() => {
     if (layoutMode === 'freeform') {
@@ -344,15 +449,41 @@ export const CharacterGraphView: React.FC = () => {
               height="1600"
               className="absolute top-0 left-0 pointer-events-none overflow-visible"
             >
+              <defs>
+                <marker
+                  id="rel-arrow"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" className="fill-text-muted/70" />
+                </marker>
+                <marker
+                  id="rel-arrow-danger"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" className="fill-danger" />
+                </marker>
+              </defs>
               {activeEdges.map((edge, idx) => {
                 const p1 = nodePositions[edge.source];
                 const p2 = nodePositions[edge.target];
                 if (!p1 || !p2) return null;
 
-                const x1 = p1.x + CARD_W / 2;
-                const y1 = p1.y + CARD_H / 2;
-                const x2 = p2.x + CARD_W / 2;
-                const y2 = p2.y + CARD_H / 2;
+                const s1 = derivedNodeById.get(edge.source)?.nodeScale ?? 1;
+                const s2 = derivedNodeById.get(edge.target)?.nodeScale ?? 1;
+                const x1 = p1.x + (CARD_W * s1) / 2;
+                const y1 = p1.y + (CARD_H * (0.9 + 0.1 * s1)) / 2;
+                const x2 = p2.x + (CARD_W * s2) / 2;
+                const y2 = p2.y + (CARD_H * (0.9 + 0.1 * s2)) / 2;
 
                 const dx = x2 - x1;
                 const dy = y2 - y1;
@@ -365,6 +496,14 @@ export const CharacterGraphView: React.FC = () => {
 
                 const isHighlighted =
                   !focusId || edge.source === focusId || edge.target === focusId;
+                const strokeWidth = edge.hasOpenIssue
+                  ? Math.max(2.5, 1.2 + (edge.strength - 1) * 0.6)
+                  : edge.isBroken
+                    ? 1.75
+                    : 1.15 + (edge.strength - 1) * 0.6;
+                const rangeText = edge.brokenAtChapter
+                  ? ` (Ch. ${edge.activeFromChapter}–${edge.brokenAtChapter})`
+                  : '';
 
                 return (
                   <g
@@ -377,31 +516,45 @@ export const CharacterGraphView: React.FC = () => {
                       d={`M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`}
                       fill="none"
                       className={edge.strokeClass}
-                      strokeWidth={edge.isBroken ? 1.75 : 1.25}
+                      strokeWidth={strokeWidth}
                       strokeDasharray={edge.isDashed ? '4 4' : undefined}
+                      markerEnd={
+                        edge.directed
+                          ? edge.hasOpenIssue || edge.isBroken
+                            ? 'url(#rel-arrow-danger)'
+                            : 'url(#rel-arrow)'
+                          : undefined
+                      }
                     />
                     <text
                       x={cx}
                       y={cy - 4}
                       textAnchor="middle"
-                      className="fill-text-muted text-xs font-normal"
+                      className={`text-xs font-normal ${
+                        edge.hasOpenIssue ? 'fill-danger font-medium' : 'fill-text-muted'
+                      }`}
                     >
-                      {edge.isBroken ? `${edge.label} (broken)` : edge.label}
+                      {edge.isBroken ? `${edge.label} (broken)${rangeText}` : `${edge.label}${rangeText}`}
                     </text>
                   </g>
                 );
               })}
             </svg>
 
-            {/* Softer Initial-Based Character Nodes */}
+            {/* Softer Initial-Based Character Nodes (sized by appearance count) */}
             {characters.map((char) => {
               const pos = nodePositions[char.id];
               if (!pos) return null;
 
+              const derived = derivedNodeById.get(char.id);
+              const scale = derived?.nodeScale ?? 1;
+              const nodeW = Math.round(CARD_W * scale);
+              const nodeH = Math.round(CARD_H * (0.92 + 0.08 * scale));
               const status = getStatusAtChapter(char.id, scrubChapter);
               const isDimmed =
                 directNeighbors !== null && !directNeighbors.has(char.id);
               const isSelected = selectedDossierEntityId === char.id;
+              const hasNodeIssue = Boolean(derived?.hasOpenIssue);
 
               return (
                 <button
@@ -423,14 +576,22 @@ export const CharacterGraphView: React.FC = () => {
                   style={{
                     left: `${pos.x}px`,
                     top: `${pos.y}px`,
-                    width: `${CARD_W}px`,
-                    height: `${CARD_H}px`,
+                    width: `${nodeW}px`,
+                    height: `${nodeH}px`,
                   }}
                   className={`absolute rounded-surface border px-3 py-2.5 text-left select-none transition-opacity duration-ui flex items-center gap-3 ${
                     isSelected
                       ? 'border-accent bg-surface'
-                      : 'border-border bg-bg hover:bg-surface/70'
-                  } ${isDimmed ? 'opacity-20' : status === 'deceased' ? 'opacity-65' : 'opacity-100'} ${
+                      : hasNodeIssue
+                        ? 'border-danger/70 bg-bg hover:bg-surface/70'
+                        : 'border-border bg-bg hover:bg-surface/70'
+                  } ${
+                    isDimmed
+                      ? 'opacity-20'
+                      : status === 'deceased' || status === 'dead'
+                      ? 'opacity-65'
+                      : 'opacity-100'
+                  } ${
                     layoutMode === 'freeform'
                       ? 'cursor-grab active:cursor-grabbing'
                       : 'cursor-pointer'
@@ -447,7 +608,9 @@ export const CharacterGraphView: React.FC = () => {
                       {status !== 'alive' && (
                         <span
                           className={`w-2 h-2 rounded-full shrink-0 ${
-                            status === 'deceased' ? 'bg-danger' : 'bg-warning'
+                            status === 'deceased' || status === 'dead'
+                              ? 'bg-danger'
+                              : 'bg-warning'
                           }`}
                           title={status}
                         />
@@ -482,9 +645,11 @@ export const CharacterGraphView: React.FC = () => {
               <div className="divide-y divide-border">
                 {filteredList.map((char) => {
                   const status = getStatusAtChapter(char.id, scrubChapter);
-                  const appCount = char.appearances.filter(
-                    (a) => a.chapterNumber <= scrubChapter
-                  ).length;
+                  const appCount =
+                    derivedNodeById.get(char.id)?.appearanceCount ??
+                    char.appearances.filter(
+                      (a) => a.chapterNumber <= scrubChapter
+                    ).length;
 
                   return (
                     <button

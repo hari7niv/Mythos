@@ -8,6 +8,7 @@ import Underline from '@tiptap/extension-underline';
 import Placeholder from '@tiptap/extension-placeholder';
 import {
   Bold,
+  Clock,
   Heading1,
   Heading2,
   Heading3,
@@ -17,20 +18,36 @@ import {
   Strikethrough,
   Type,
   Underline as UnderlineIcon,
+  X,
 } from 'lucide-react';
 import { TypographyPopover } from '@/components/TypographyPopover';
+import {
+  StableParagraphId,
+  extractEditorParagraphs,
+} from '@/extensions/StableParagraphId';
+import { entitiesBridge } from '@/services/entitiesBridge';
+import { jobsBridge } from '@/services/jobsBridge';
+import { loreBridge } from '@/services/loreBridge';
+import { defaultStoryTime, storyTimeBridge } from '@/services/storyTimeBridge';
 import { useStudioStore } from '@/store/useStudioStore';
 import type {
   CanonConflict,
   EditorWidthPreset,
   EntityRecord,
+  JobQueueSnapshot,
   ManuscriptFontId,
+  ProviderHealth,
+  SceneTimeMode,
+  SceneTimeSuggestion,
   SpellingIssue,
+  SuggestedEntity,
 } from '@/types/studio';
 
 interface BookEditorProps {
   typographyOpen?: boolean;
   setTypographyOpen?: (open: boolean) => void;
+  modelHealth?: ProviderHealth | null;
+  onOpenModels?: () => void;
 }
 
 interface IssueSnapshot {
@@ -163,8 +180,11 @@ function buildIssueDecorations(doc: any, snapshot: IssueSnapshot): DecorationSet
 export const BookEditor: React.FC<BookEditorProps> = ({
   typographyOpen: controlledTypoOpen,
   setTypographyOpen: setControlledTypoOpen,
+  modelHealth,
+  onOpenModels,
 }) => {
   const {
+    currentBookId,
     scenes,
     activeSceneId,
     entities,
@@ -175,21 +195,49 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     isSaving,
     lastSavedAt,
     selectScene,
+    placeSceneTime,
     updateSceneContent,
     fixSpellingIssue,
+    setConflicts,
     resolveConflictUpdateCanon,
     resolveConflictFixText,
-    resolveConflictDisguise,
+    resolveConflictIgnore,
+    resolveConflictDismissMaybe,
     openEntityDossier,
     highlightedParagraph,
   } = useStudioStore();
 
   const scene = scenes[activeSceneId];
   const editorWrapperRef = useRef<HTMLDivElement>(null);
+  const idleSyncTimerRef = useRef<number | null>(null);
+  const lastSyncedSigRef = useRef<string>('');
+  const dirtyForSyncRef = useRef<boolean>(false);
 
   const [localTypoOpen, setLocalTypoOpen] = useState(false);
   const typoOpen = controlledTypoOpen ?? localTypoOpen;
   const setTypoOpen = setControlledTypoOpen ?? setLocalTypoOpen;
+
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [jobSnapshot, setJobSnapshot] = useState<JobQueueSnapshot | null>(null);
+  const [suggestedEntities, setSuggestedEntities] = useState<SuggestedEntity[]>([]);
+  const [mergeTargetBySug, setMergeTargetBySug] = useState<Record<string, string>>({});
+  const [suggestedTrayOpen, setSuggestedTrayOpen] = useState(true);
+  const [maybeOpen, setMaybeOpen] = useState(false);
+
+  // "When" scene time controls & suggestion chip
+  const [whenMenuOpen, setWhenMenuOpen] = useState(false);
+  const [anchorPickerMode, setAnchorPickerMode] = useState<
+    'flashback' | 'flashforward' | null
+  >(null);
+  const [anchorRelation, setAnchorRelation] = useState<'before' | 'after'>('before');
+  const [anchorTargetId, setAnchorTargetId] = useState<string>('');
+  const [timeSuggestions, setTimeSuggestions] = useState<
+    Record<string, SceneTimeSuggestion>
+  >({});
+  const [dismissedSuggestions, setDismissedSuggestions] = useState<
+    Record<string, boolean>
+  >({});
+  const whenRef = useRef<HTMLDivElement>(null);
 
   const [ignoredIds, setIgnoredIds] = useState<Record<string, boolean>>({});
   const [selectionToolbarPos, setSelectionToolbarPos] = useState<{
@@ -218,6 +266,19 @@ export const BookEditor: React.FC<BookEditorProps> = ({
         (c) =>
           c.sceneId === activeSceneId &&
           c.status === 'contradiction' &&
+          !c.isMaybe &&
+          !ignoredIds[c.id]
+      ),
+    [conflicts, activeSceneId, ignoredIds]
+  );
+
+  const maybeConflicts = useMemo(
+    () =>
+      conflicts.filter(
+        (c) =>
+          c.sceneId === activeSceneId &&
+          c.status === 'contradiction' &&
+          Boolean(c.isMaybe) &&
           !ignoredIds[c.id]
       ),
     [conflicts, activeSceneId, ignoredIds]
@@ -270,6 +331,46 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     []
   );
 
+  const getActivePid = (ed: any): string | null => {
+    try {
+      const { $from } = ed.state.selection;
+      for (let d = $from.depth; d >= 0; d--) {
+        const node = $from.node(d);
+        if (node?.attrs?.pid) return String(node.attrs.pid);
+      }
+    } catch {
+      // Ignore selection error
+    }
+    return null;
+  };
+
+  const flushParagraphSync = (ed: any, force = false) => {
+    if (idleSyncTimerRef.current !== null) {
+      window.clearTimeout(idleSyncTimerRef.current);
+      idleSyncTimerRef.current = null;
+    }
+    if (!currentBookId || !scene || !ed || ed.isDestroyed) return;
+    if (!force && !dirtyForSyncRef.current) return;
+
+    const paragraphs = extractEditorParagraphs(ed.state.doc);
+    const sig = `${scene.id}::${paragraphs
+      .map((p) => `${p.pid}:${p.idx}:${p.text}`)
+      .join('\n')}`;
+    dirtyForSyncRef.current = false;
+    if (!force && sig === lastSyncedSigRef.current) return;
+    lastSyncedSigRef.current = sig;
+
+    jobsBridge
+      .syncParagraphs({
+        bookId: currentBookId,
+        sceneId: scene.id,
+        activePid: getActivePid(ed),
+        paragraphs,
+      })
+      .then(setJobSnapshot)
+      .catch(() => {});
+  };
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -279,13 +380,38 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       Placeholder.configure({
         placeholder: 'Begin writing… Type / for blocks or @ to link a character.',
       }),
+      StableParagraphId,
       issuesExtension,
     ],
     content: scene?.contentHtml || '',
+    editorProps: {
+      handleKeyDown: (_view, event) => {
+        if (event.key === 'Enter' && editorRef.current) {
+          const ed = editorRef.current;
+          window.setTimeout(() => {
+            dirtyForSyncRef.current = true;
+            flushParagraphSync(ed, true);
+          }, 25);
+        }
+        return false;
+      },
+    },
+    onBlur: ({ editor: ed }) => {
+      flushParagraphSync(ed);
+    },
     onUpdate: ({ editor: ed }) => {
       if (!scene) return;
       const html = ed.getHTML();
       updateSceneContent(scene.id, html);
+
+      // Paragraph change detection: 2s idle after typing (coalesced, never per-keystroke)
+      dirtyForSyncRef.current = true;
+      if (idleSyncTimerRef.current !== null) {
+        window.clearTimeout(idleSyncTimerRef.current);
+      }
+      idleSyncTimerRef.current = window.setTimeout(() => {
+        flushParagraphSync(ed);
+      }, 2000);
 
       const { from } = ed.state.selection;
       const textBefore = ed.state.doc.textBetween(Math.max(0, from - 24), from, '\n');
@@ -319,6 +445,69 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       });
     },
   });
+
+  const editorRef = useRef<any>(null);
+  editorRef.current = editor;
+
+  // Subscribe to background job queue status & scene time suggestions
+  useEffect(() => {
+    if (!currentBookId) return;
+    jobsBridge.getStatus(currentBookId).then(setJobSnapshot).catch(() => {});
+    const unsubJobs = jobsBridge.onStatusChanged((snap) => {
+      if (snap.bookId === currentBookId) {
+        setJobSnapshot(snap);
+      }
+    });
+    const unsubTime = storyTimeBridge.onTimeSuggestion((suggestion) => {
+      if (suggestion.bookId === currentBookId) {
+        setTimeSuggestions((prev) => ({
+          ...prev,
+          [suggestion.sceneId]: suggestion,
+        }));
+      }
+    });
+    entitiesBridge
+      .getSuggested(currentBookId)
+      .then(setSuggestedEntities)
+      .catch(() => {});
+    const unsubSuggested = entitiesBridge.onSuggestedChanged((payload) => {
+      if (payload.bookId === currentBookId) {
+        setSuggestedEntities(payload.suggested);
+        if (payload.suggested.length > 0) setSuggestedTrayOpen(true);
+      }
+    });
+    loreBridge
+      .getIssues(currentBookId)
+      .then((list) => {
+        if (list) setConflicts(currentBookId, list);
+      })
+      .catch(() => {});
+    const unsubIssues = loreBridge.onIssuesChanged((payload) => {
+      if (payload.bookId === currentBookId) {
+        setConflicts(payload.bookId, payload.issues);
+      }
+    });
+    return () => {
+      unsubJobs();
+      unsubTime();
+      unsubSuggested();
+      unsubIssues();
+      if (idleSyncTimerRef.current !== null) {
+        window.clearTimeout(idleSyncTimerRef.current);
+      }
+    };
+  }, [currentBookId, setConflicts]);
+
+  useEffect(() => {
+    if (!whenMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (whenRef.current && !whenRef.current.contains(e.target as Node)) {
+        setWhenMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onOutside);
+    return () => window.removeEventListener('mousedown', onOutside);
+  }, [whenMenuOpen]);
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
@@ -453,21 +642,57 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       ? activeSpellingIssues.find((s) => s.id === issuePopover.id)
       : undefined;
 
+  const computeSuggestionReplacement = (c: CanonConflict): string => {
+    if (c.suggestedFix && c.suggestedFix.trim()) {
+      return c.suggestedFix.trim();
+    }
+    if (c.conflictingText.toLowerCase().includes('eyes')) {
+      return `${c.establishedValue.toLowerCase()} eyes`;
+    }
+    return c.establishedValue || c.conflictingText;
+  };
+
+  const applySuggestionTextForConflict = async (
+    c: CanonConflict,
+    range?: { from: number; to: number }
+  ) => {
+    if (!editor) return;
+    const replacement = computeSuggestionReplacement(c);
+    let targetRange = range;
+
+    if (!targetRange && c.conflictingText) {
+      editor.state.doc.descendants((node: any, pos: number) => {
+        if (targetRange || !node.isTextblock) return false;
+        const matches = findTermPositionsInBlock(node, pos, c.conflictingText);
+        if (matches.length > 0) {
+          targetRange = matches[0];
+          return false;
+        }
+        return false;
+      });
+    }
+
+    if (targetRange) {
+      editor
+        .chain()
+        .focus()
+        .insertContentAt({ from: targetRange.from, to: targetRange.to }, replacement)
+        .run();
+    }
+
+    await resolveConflictFixText(c.id);
+    setIgnoredIds((prev) => ({ ...prev, [c.id]: true }));
+    if (issuePopover?.id === c.id) {
+      setIssuePopover(null);
+    }
+  };
+
   const handleAcceptConflictFix = async () => {
-    if (!activeConflict || !issuePopover || !editor) return;
-    const replacement = activeConflict.conflictingText.toLowerCase().includes('eyes')
-      ? `${activeConflict.establishedValue.toLowerCase()} eyes`
-      : activeConflict.establishedValue;
-
-    editor
-      .chain()
-      .focus()
-      .insertContentAt({ from: issuePopover.from, to: issuePopover.to }, replacement)
-      .run();
-
-    await resolveConflictFixText(activeConflict.id);
-    setIgnoredIds((prev) => ({ ...prev, [activeConflict.id]: true }));
-    setIssuePopover(null);
+    if (!activeConflict || !issuePopover) return;
+    await applySuggestionTextForConflict(activeConflict, {
+      from: issuePopover.from,
+      to: issuePopover.to,
+    });
   };
 
   const handleUpdateStoryTrait = async () => {
@@ -478,12 +703,48 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
   const handleIgnoreConflict = async () => {
     if (!activeConflict) return;
-    await resolveConflictDisguise(activeConflict.id);
+    await resolveConflictIgnore(activeConflict.id);
     setIgnoredIds((prev) => ({ ...prev, [activeConflict.id]: true }));
     setIssuePopover(null);
   };
 
   const widthClass = WIDTH_CLASSES[typography.editorWidth];
+
+  const timeMode: SceneTimeMode = scene?.timeMode || 'present';
+  const whenButtonLabel =
+    timeMode === 'flashback'
+      ? 'Earlier'
+      : timeMode === 'flashforward'
+        ? 'Later'
+        : timeMode === 'dream'
+          ? 'Dream'
+          : 'Now';
+
+  const activeSuggestion =
+    scene &&
+    timeSuggestions[scene.id] &&
+    !dismissedSuggestions[scene.id] &&
+    timeSuggestions[scene.id].mode !== timeMode
+      ? timeSuggestions[scene.id]
+      : null;
+
+  const anchorCandidates = useMemo(() => {
+    return Object.values(scenes)
+      .filter((s) => s.id !== activeSceneId)
+      .sort(
+        (a, b) =>
+          (a.storyTime ?? defaultStoryTime(a.chapterNumber, a.sequenceIndex)) -
+            (b.storyTime ?? defaultStoryTime(b.chapterNumber, b.sequenceIndex)) ||
+          a.sequenceIndex - b.sequenceIndex
+      );
+  }, [scenes, activeSceneId]);
+
+  const openAnchorPicker = (mode: 'flashback' | 'flashforward') => {
+    setWhenMenuOpen(false);
+    setAnchorPickerMode(mode);
+    setAnchorRelation(mode === 'flashback' ? 'before' : 'after');
+    setAnchorTargetId(anchorCandidates[0]?.id || '');
+  };
 
   if (!scene) {
     const firstScene = Object.values(scenes)[0];
@@ -505,8 +766,70 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
   return (
     <div className="flex-1 h-full flex flex-col min-w-0 bg-bg overflow-hidden relative">
-      {/* Quiet Editor Header Strip for Text & style */}
-      <div className="h-10 px-6 flex items-center justify-end shrink-0">
+      {/* Quiet Editor Header Strip for When & Text & style */}
+      <div className="h-10 px-6 flex items-center justify-end gap-2 shrink-0">
+        <div className="relative" ref={whenRef}>
+          <button
+            type="button"
+            onClick={() => setWhenMenuOpen((o) => !o)}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-control text-xs transition-colors duration-ui ${
+              whenMenuOpen || timeMode !== 'present'
+                ? 'bg-surface text-text'
+                : 'text-text-muted hover:text-text hover:bg-surface'
+            }`}
+            title="When this scene happens in story time"
+          >
+            <Clock className="w-4 h-4" strokeWidth={1.5} />
+            <span>When: {whenButtonLabel}</span>
+          </button>
+
+          {whenMenuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 mt-1 w-60 rounded-surface border border-border bg-bg shadow-float p-1 z-40 text-xs space-y-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setWhenMenuOpen(false);
+                  placeSceneTime(scene.id, 'present');
+                }}
+                className="w-full text-left px-3 py-2 rounded-control hover:bg-surface"
+              >
+                <div className="font-medium text-text">Now</div>
+                <div className="text-text-muted">Follows the story</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAnchorPicker('flashback')}
+                className="w-full text-left px-3 py-2 rounded-control hover:bg-surface"
+              >
+                <div className="font-medium text-text">Earlier</div>
+                <div className="text-text-muted">Flashback before or after a scene</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAnchorPicker('flashforward')}
+                className="w-full text-left px-3 py-2 rounded-control hover:bg-surface"
+              >
+                <div className="font-medium text-text">Later</div>
+                <div className="text-text-muted">Flash-forward before or after a scene</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWhenMenuOpen(false);
+                  placeSceneTime(scene.id, 'dream');
+                }}
+                className="w-full text-left px-3 py-2 rounded-control hover:bg-surface"
+              >
+                <div className="font-medium text-text">Dream or vision</div>
+                <div className="text-text-muted">Non-literal or imagined scene</div>
+              </button>
+            </div>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={() => setTypoOpen(!typoOpen)}
@@ -523,6 +846,162 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
       <TypographyPopover open={typoOpen} onClose={() => setTypoOpen(false)} />
 
+      {/* Dismissible Scene Time Suggestion Chip */}
+      {activeSuggestion && (
+        <div className="px-6 pb-2 flex justify-center shrink-0">
+          <div className={`w-full ${widthClass} flex items-center justify-between gap-3 px-3 py-2 rounded-surface border border-border bg-surface text-xs`}>
+            <span className="text-text">
+              This looks like a{' '}
+              {activeSuggestion.mode === 'flashback'
+                ? 'flashback'
+                : activeSuggestion.mode === 'flashforward'
+                  ? 'flash-forward'
+                  : 'dream or vision'}
+              .{' '}
+              {activeSuggestion.mode === 'flashback'
+                ? 'Place it earlier?'
+                : activeSuggestion.mode === 'flashforward'
+                  ? 'Place it later?'
+                  : 'Mark as dream?'}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    activeSuggestion.mode === 'flashback' ||
+                    activeSuggestion.mode === 'flashforward'
+                  ) {
+                    openAnchorPicker(activeSuggestion.mode);
+                  } else {
+                    placeSceneTime(scene.id, activeSuggestion.mode);
+                  }
+                  setDismissedSuggestions((p) => ({ ...p, [scene.id]: true }));
+                }}
+                className="font-medium text-accent hover:underline"
+              >
+                {activeSuggestion.mode === 'flashback'
+                  ? 'Place earlier'
+                  : activeSuggestion.mode === 'flashforward'
+                    ? 'Place later'
+                    : 'Mark as dream'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedSuggestions((p) => ({ ...p, [scene.id]: true }))
+                }
+                aria-label="Dismiss suggestion"
+                className="p-0.5 rounded-control text-text-muted hover:text-text"
+              >
+                <X className="w-4 h-4" strokeWidth={1.5} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Anchor Picker Modal for Earlier / Later Placement */}
+      {anchorPickerMode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-text/25 p-4"
+          onClick={() => setAnchorPickerMode(null)}
+        >
+          <form
+            role="dialog"
+            aria-label="Place scene in story time"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!anchorTargetId) return;
+              const anchor =
+                anchorRelation === 'before'
+                  ? { before: anchorTargetId }
+                  : { after: anchorTargetId };
+              await placeSceneTime(scene.id, anchorPickerMode, anchor);
+              setAnchorPickerMode(null);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-surface border border-border bg-bg shadow-float p-5 space-y-4 text-sm"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-text">
+                {anchorPickerMode === 'flashback'
+                  ? 'Place flashback earlier'
+                  : 'Place flash-forward later'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setAnchorPickerMode(null)}
+                aria-label="Close"
+                className="p-1 rounded-control text-text-muted hover:text-text hover:bg-surface"
+              >
+                <X className="w-4 h-4" strokeWidth={1.5} />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-surface bg-surface text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAnchorRelation('before')}
+                  className={`py-1.5 rounded-control font-medium transition-colors duration-ui ${
+                    anchorRelation === 'before'
+                      ? 'bg-bg text-text shadow-sm'
+                      : 'text-text-muted hover:text-text'
+                  }`}
+                >
+                  Before scene
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnchorRelation('after')}
+                  className={`py-1.5 rounded-control font-medium transition-colors duration-ui ${
+                    anchorRelation === 'after'
+                      ? 'bg-bg text-text shadow-sm'
+                      : 'text-text-muted hover:text-text'
+                  }`}
+                >
+                  After scene
+                </button>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-xs text-text-muted">Reference scene</span>
+                <select
+                  value={anchorTargetId}
+                  onChange={(e) => setAnchorTargetId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-control border border-border bg-surface text-sm text-text outline-none"
+                >
+                  {anchorCandidates.map((cand) => (
+                    <option key={cand.id} value={cand.id}>
+                      {cand.chapterNumber > 0 ? `Ch. ${cand.chapterNumber}: ` : ''}
+                      {cand.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAnchorPickerMode(null)}
+                className="px-3 py-1.5 rounded-control text-xs font-medium text-text-muted hover:text-text hover:bg-surface"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!anchorTargetId}
+                className="px-4 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 disabled:opacity-50"
+              >
+                Place scene
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Scrollable Manuscript Canvas */}
       <div
         className="flex-1 overflow-y-auto px-6 sm:px-10 py-8 relative"
@@ -538,11 +1017,24 @@ export const BookEditor: React.FC<BookEditorProps> = ({
         >
           {/* Chapter Title & Quiet Scene Header */}
           <header className="mb-10">
-            {scene.chapterNumber > 0 && scene.chapterNumber <= 15 && (
-              <div className="text-xs font-medium text-text-muted mb-1 tabular-nums">
-                Chapter {scene.chapterNumber}
+            {(scene.chapterNumber > 0 && scene.chapterNumber <= 15) ||
+            timeMode !== 'present' ? (
+              <div className="flex items-center gap-2 text-xs font-medium text-text-muted mb-1 tabular-nums">
+                {scene.chapterNumber > 0 && scene.chapterNumber <= 15 && (
+                  <span>Chapter {scene.chapterNumber}</span>
+                )}
+                {timeMode !== 'present' && (
+                  <span>
+                    {scene.chapterNumber > 0 && scene.chapterNumber <= 15 ? '· ' : ''}
+                    {timeMode === 'flashback'
+                      ? 'Flashback'
+                      : timeMode === 'flashforward'
+                        ? 'Flash-forward'
+                        : 'Dream'}
+                  </span>
+                )}
               </div>
-            )}
+            ) : null}
             <h1 className="font-serif text-xl font-semibold text-text">
               {scene.title}
             </h1>
@@ -751,14 +1243,12 @@ export const BookEditor: React.FC<BookEditorProps> = ({
                       Continuity check
                     </div>
                     <p className="text-sm text-text leading-snug">
-                      {activeConflict.entityName}’s {activeConflict.attribute.toLowerCase()} was{' '}
-                      <strong className="font-semibold">{activeConflict.establishedValue}</strong> in
-                      Chapters {activeConflict.establishedFromChapter}–{activeConflict.establishedUntilChapter}.
+                      {activeConflict.note ||
+                        `${activeConflict.entityName}’s ${activeConflict.attribute.toLowerCase()} was ${activeConflict.establishedValue} in Chapters ${activeConflict.establishedFromChapter}–${activeConflict.establishedUntilChapter}.`}
                     </p>
                     <p className="text-xs text-text-muted">
-                      Suggestion: change “{activeConflict.conflictingText}” to{' '}
-                      {activeConflict.establishedValue.toLowerCase()} eyes, or update the story from Chapter{' '}
-                      {activeConflict.chapterNumber}.
+                      Suggestion: replace “{activeConflict.conflictingText}” with “
+                      {computeSuggestionReplacement(activeConflict)}”.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -767,14 +1257,14 @@ export const BookEditor: React.FC<BookEditorProps> = ({
                       onClick={handleAcceptConflictFix}
                       className="px-3 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 transition-opacity duration-ui"
                     >
-                      Accept “{activeConflict.establishedValue}”
+                      Apply suggestion text
                     </button>
                     <button
                       type="button"
                       onClick={handleUpdateStoryTrait}
                       className="px-3 py-1.5 rounded-control border border-border text-xs font-medium text-text hover:bg-surface transition-colors duration-ui"
                     >
-                      Update story
+                      Update canon
                     </button>
                     <button
                       type="button"
@@ -788,15 +1278,339 @@ export const BookEditor: React.FC<BookEditorProps> = ({
               )}
             </div>
           )}
+
+          {/* Margin Continuity Cards & Quiet "Maybe" List */}
+          {(activeConflicts.length > 0 || maybeConflicts.length > 0) && (
+            <aside
+              aria-label="Continuity margin notes"
+              className="mt-8 xl:mt-0 xl:absolute xl:top-24 xl:left-full xl:ml-6 xl:w-72 space-y-3"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {activeConflicts.map((c) => (
+                <div
+                  key={c.id}
+                  className="rounded-surface border border-border bg-bg shadow-sm p-3 space-y-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-danger">
+                      {c.entityName} · {c.attribute}
+                    </span>
+                    <span className="text-text-muted tabular-nums">
+                      Ch. {c.establishedFromChapter} → {c.chapterNumber}
+                    </span>
+                  </div>
+                  <p className="text-sm text-text leading-snug">
+                    {c.note ||
+                      `${c.entityName}’s ${c.attribute.toLowerCase()} was “${c.establishedValue}”, written here as “${c.conflictingText}”.`}
+                  </p>
+                  {c.suggestedFix && (
+                    <p className="text-xs text-text-muted">
+                      Suggested fix: “{c.suggestedFix}”
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => applySuggestionTextForConflict(c)}
+                      className="px-2.5 py-1 rounded-control bg-accent text-bg font-medium hover:opacity-90 transition-opacity duration-ui"
+                    >
+                      Apply suggestion text
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resolveConflictUpdateCanon(c.id)}
+                      className="px-2.5 py-1 rounded-control border border-border text-text font-medium hover:bg-surface transition-colors duration-ui"
+                    >
+                      Update canon
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await resolveConflictIgnore(c.id);
+                        setIgnoredIds((prev) => ({ ...prev, [c.id]: true }));
+                      }}
+                      className="px-2 py-1 rounded-control text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+                    >
+                      Ignore
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {maybeConflicts.length > 0 && (
+                <div className="rounded-surface border border-border bg-surface/60 p-3 space-y-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setMaybeOpen((o) => !o)}
+                    className="w-full flex items-center justify-between font-medium text-text-muted hover:text-text"
+                  >
+                    <span>Maybe ({maybeConflicts.length})</span>
+                    <span>{maybeOpen ? 'Hide' : 'Show'}</span>
+                  </button>
+
+                  {maybeOpen && (
+                    <div className="divide-y divide-border pt-1">
+                      {maybeConflicts.map((m) => (
+                        <div key={m.id} className="py-2 space-y-1.5">
+                          <div className="font-medium text-text">
+                            {m.entityName} · {m.attribute}
+                          </div>
+                          <p className="text-text-muted leading-snug">
+                            {m.note}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => resolveConflictDismissMaybe(m.id)}
+                              className="text-text-muted hover:text-text underline"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </aside>
+          )}
         </div>
       </div>
 
+      {/* Quiet "New characters detected" Tray */}
+      {suggestedEntities.length > 0 && currentBookId && (
+        <div className="px-6 py-2 flex justify-center shrink-0">
+          <div className={`w-full ${widthClass} rounded-surface border border-border bg-surface px-3.5 py-2.5 text-xs space-y-2`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-text tabular-nums">
+                New characters detected ({suggestedEntities.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setSuggestedTrayOpen((o) => !o)}
+                className="text-text-muted hover:text-text"
+              >
+                {suggestedTrayOpen ? 'Hide' : 'Show'}
+              </button>
+            </div>
+
+            {suggestedTrayOpen && (
+              <div className="divide-y divide-border">
+                {suggestedEntities.map((sug) => {
+                  const existingChoices = Object.values(entities);
+                  const selectedTarget =
+                    mergeTargetBySug[sug.id] || existingChoices[0]?.id || '';
+                  return (
+                    <div
+                      key={sug.id}
+                      className="py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-medium text-text">{sug.name}</span>
+                        <span className="ml-2 text-text-muted capitalize">
+                          {sug.category}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = await entitiesBridge.confirmSuggested(
+                              currentBookId,
+                              sug.id
+                            );
+                            setSuggestedEntities(next);
+                          }}
+                          className="px-2.5 py-1 rounded-control bg-accent text-bg font-medium hover:opacity-90"
+                        >
+                          Confirm
+                        </button>
+
+                        {existingChoices.length > 0 && (
+                          <div className="flex items-center gap-1">
+                            <select
+                              value={selectedTarget}
+                              onChange={(e) =>
+                                setMergeTargetBySug((prev) => ({
+                                  ...prev,
+                                  [sug.id]: e.target.value,
+                                }))
+                              }
+                              aria-label={`Merge ${sug.name} into`}
+                              className="px-2 py-1 rounded-control border border-border bg-bg text-text outline-none"
+                            >
+                              {existingChoices.map((ent) => (
+                                <option key={ent.id} value={ent.id}>
+                                  {ent.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!selectedTarget) return;
+                                const next = await entitiesBridge.mergeSuggested(
+                                  currentBookId,
+                                  sug.id,
+                                  selectedTarget
+                                );
+                                setSuggestedEntities(next);
+                              }}
+                              className="px-2 py-1 rounded-control border border-border bg-bg text-text hover:bg-bg/70"
+                            >
+                              Merge into…
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = await entitiesBridge.ignoreSuggested(
+                              currentBookId,
+                              sug.id
+                            );
+                            setSuggestedEntities(next);
+                          }}
+                          className="px-2 py-1 rounded-control text-text-muted hover:text-text"
+                        >
+                          Ignore
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Quiet Bottom Status Line */}
-      <footer className="h-9 px-6 flex items-center justify-center shrink-0">
+      <footer className="h-9 px-6 flex items-center justify-center shrink-0 relative">
         <div className={`w-full ${widthClass} flex items-center justify-between text-xs text-text-muted tabular-nums`}>
           <span>{scene.wordCount.toLocaleString()} words</span>
-          <span>{isSaving ? 'Saving…' : lastSavedAt}</span>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setActivityOpen((o) => !o)}
+              className={`transition-colors duration-ui hover:text-text ${
+                (jobSnapshot?.failedCount || 0) > 0 ? 'text-danger' : 'text-text-muted'
+              }`}
+              title="View background analysis activity"
+            >
+              {(jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0) > 0
+                ? `Analyzing ${(jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0)} ${
+                    (jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0) === 1
+                      ? 'paragraph'
+                      : 'paragraphs'
+                  }`
+                : (jobSnapshot?.failedCount || 0) > 0
+                  ? `${jobSnapshot?.failedCount} analysis failed`
+                  : 'Analysis ready'}
+            </button>
+            {onOpenModels && (
+              <button
+                type="button"
+                onClick={onOpenModels}
+                title={modelHealth?.error || 'Open model settings'}
+                className="flex items-center gap-1.5 text-text-muted hover:text-text transition-colors duration-ui"
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    modelHealth?.ok ? 'bg-success' : 'bg-text-muted/60'
+                  }`}
+                />
+                <span>{modelHealth?.ok ? 'Models ready' : 'Models offline'}</span>
+              </button>
+            )}
+            <span>{isSaving ? 'Saving…' : lastSavedAt}</span>
+          </div>
         </div>
+
+        {/* Small Activity Popover */}
+        {activityOpen && (
+          <div
+            role="dialog"
+            aria-label="Analysis activity"
+            className="absolute bottom-10 right-6 z-40 w-80 rounded-surface border border-border bg-bg shadow-float p-3 space-y-3 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-text">Activity</span>
+              <button
+                type="button"
+                onClick={() => setActivityOpen(false)}
+                aria-label="Close activity"
+                className="p-1 rounded-control text-text-muted hover:text-text hover:bg-surface"
+              >
+                <X className="w-4 h-4" strokeWidth={1.5} />
+              </button>
+            </div>
+
+            {currentBookId && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    jobsBridge
+                      .rescanChapter(currentBookId, scene.chapterNumber)
+                      .then(setJobSnapshot)
+                  }
+                  className="px-2.5 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                >
+                  Re-scan chapter
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    jobsBridge.rescanBook(currentBookId).then(setJobSnapshot)
+                  }
+                  className="px-2.5 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                >
+                  Re-scan book
+                </button>
+              </div>
+            )}
+
+            <div className="max-h-56 overflow-y-auto divide-y divide-border">
+              {!jobSnapshot || jobSnapshot.jobs.length === 0 ? (
+                <p className="py-4 text-center text-text-muted">
+                  No recent analysis jobs.
+                </p>
+              ) : (
+                jobSnapshot.jobs.map((job) => (
+                  <div key={job.id} className="py-2 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-text font-medium truncate">
+                        {job.type === 'analyze_paragraph'
+                          ? `Paragraph ${job.paragraphIdx ?? ''}`
+                          : job.type}
+                      </span>
+                      <span
+                        className={`capitalize ${
+                          job.status === 'failed'
+                            ? 'text-danger'
+                            : job.status === 'completed'
+                              ? 'text-success'
+                              : 'text-text-muted'
+                        }`}
+                      >
+                        {job.status}
+                      </span>
+                    </div>
+                    {job.error && (
+                      <p className="text-danger truncate" title={job.error}>
+                        {job.error}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </footer>
     </div>
   );

@@ -1,6 +1,7 @@
 import type {
   AnalyzeParagraphPayload,
   AnalyzeParagraphResult,
+  CanonConflict,
   EntityRecord,
   LoreCitation,
   LoreQAEntry,
@@ -20,14 +21,22 @@ export const loreBridge = {
     return { ok: true, savedAt: new Date().toISOString() };
   },
 
+  async getIssues(bookId: string): Promise<CanonConflict[] | null> {
+    if (window.electronAPI?.canon?.getIssues) {
+      return window.electronAPI.canon.getIssues(bookId);
+    }
+    return null;
+  },
+
   async updateCanonState(payload: {
+    bookId?: string;
     entityId: string;
     attribute: string;
     newValue: string;
     fromChapter: number;
     sceneId: string;
     paragraphIndex: number;
-  }): Promise<{ ok: boolean }> {
+  }): Promise<{ ok: boolean; issues?: CanonConflict[] }> {
     if (window.electronAPI?.canon?.updateState) {
       return window.electronAPI.canon.updateState(payload);
     }
@@ -35,13 +44,23 @@ export const loreBridge = {
   },
 
   async resolveConflict(payload: {
+    bookId?: string;
     conflictId: string;
-    resolution: 'update-canon' | 'fix-text' | 'disguise';
-  }): Promise<{ ok: boolean }> {
+    resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
+  }): Promise<{ ok: boolean; issues?: CanonConflict[] }> {
     if (window.electronAPI?.canon?.resolveConflict) {
       return window.electronAPI.canon.resolveConflict(payload);
     }
     return { ok: true };
+  },
+
+  onIssuesChanged(
+    cb: (payload: { bookId: string; issues: CanonConflict[] }) => void
+  ): () => void {
+    if (window.electronAPI?.canon?.onIssuesChanged) {
+      return window.electronAPI.canon.onIssuesChanged(cb);
+    }
+    return () => {};
   },
 
   async analyzeParagraph(payload: AnalyzeParagraphPayload): Promise<AnalyzeParagraphResult> {

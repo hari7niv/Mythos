@@ -2,6 +2,188 @@ export type ViewTab = 'write' | 'timeline' | 'graph';
 export type AppScreen = 'library' | 'editor';
 export type ThemeMode = 'paper' | 'matte' | 'sepia';
 export type EditorDisplayMode = 'draft' | 'typeset';
+export type SceneTimeMode = 'present' | 'flashback' | 'flashforward' | 'dream' | 'unknown';
+
+export type StoryTimeAnchor =
+  | { before: string }
+  | { after: string }
+  | { between: [string, string] };
+
+export interface StoryTimeOrderItem {
+  sceneId: string;
+  title: string;
+  chapterNumber: number;
+  sequenceIndex: number;
+  storyTime: number;
+  timeMode: SceneTimeMode;
+}
+
+export interface SceneTimeSuggestion {
+  bookId: string;
+  sceneId: string;
+  mode: SceneTimeMode;
+  confidence: number;
+  evidence: string;
+  relativeHint?: string | null;
+}
+
+export type AttributeKind = 'trait' | 'state' | 'mutable';
+export type AttributeCardinality = 'single' | 'multi';
+
+export interface AttributeDefinition {
+  key: string;
+  label: string;
+  kind: AttributeKind;
+  cardinality: AttributeCardinality;
+  aliases: string[];
+  synonyms: Record<string, string>;
+  terminalValues: string[];
+}
+
+export interface AttributeRegistryConfig {
+  version: number;
+  attributes: AttributeDefinition[];
+}
+
+export type FactCertainty = 'stated' | 'implied' | 'claim' | 'belief';
+export type FactScope = 'permanent' | 'current' | 'past';
+export type FactStatus = 'active' | 'superseded';
+
+export interface UpsertFactInput {
+  id?: string;
+  entityId: string;
+  attribute: string;
+  value: string;
+  certainty: FactCertainty;
+  claimedBy?: string | null;
+  paragraphId?: string | null;
+  sourceHash?: string;
+  storyTime: number;
+  scope?: FactScope;
+  evidence: string;
+  explicitSupersede?: boolean;
+}
+
+export interface EntityStateFact {
+  id: string;
+  attribute: string;
+  value: string;
+  valueNorm: string;
+  certainty: string;
+  scope: string;
+  storyTime: number;
+  evidence: string;
+  paragraphId: string | null;
+  kind?: AttributeKind;
+  cardinality?: AttributeCardinality;
+}
+
+export interface EntityStateSnapshot {
+  entityId: string;
+  storyTime: number;
+  attributes: Record<string, EntityStateFact>;
+  multiAttributes?: Record<string, EntityStateFact[]>;
+  facts: EntityStateFact[];
+}
+
+export interface DossierFactItem {
+  id: string;
+  attribute: string;
+  attributeLabel: string;
+  kind: AttributeKind;
+  cardinality: AttributeCardinality;
+  value: string;
+  valueNorm: string;
+  certainty: FactCertainty;
+  claimedById: string | null;
+  claimedByName: string | null;
+  scope: FactScope;
+  status: FactStatus;
+  storyTime: number;
+  evidence: string;
+  sceneId: string | null;
+  chapterNumber: number | null;
+  sceneTitle: string | null;
+  paragraphId: string | null;
+  paragraphIndex: number | null;
+  isTerminal?: boolean;
+}
+
+export interface DossierClaimItem {
+  id: string;
+  attribute: string;
+  attributeLabel: string;
+  value: string;
+  valueNorm: string;
+  certainty: FactCertainty;
+  claimedById: string | null;
+  claimedByName: string;
+  storyTime: number;
+  evidence: string;
+  sceneId: string | null;
+  chapterNumber: number | null;
+  sceneTitle: string | null;
+  paragraphId: string | null;
+  paragraphIndex: number | null;
+}
+
+export interface DossierRelationshipItem {
+  id: string;
+  otherId: string;
+  otherName: string;
+  otherCategory: EntityCategory;
+  type: string;
+  label: string;
+  directed: boolean;
+  isOutgoing: boolean;
+  fromStoryTime: number;
+  toStoryTime: number | null;
+  brokenAtChapter: number | null;
+  revealedAtChapter: number | null;
+  isBroken: boolean;
+  isSecret: boolean;
+  evidence: string;
+  sceneId: string | null;
+  chapterNumber: number | null;
+  sceneTitle: string | null;
+  paragraphId: string | null;
+  paragraphIndex: number | null;
+}
+
+export interface DossierAppearanceItem {
+  sceneId: string;
+  chapterNumber: number;
+  sceneTitle: string;
+  storyTime: number;
+  timeMode: SceneTimeMode;
+  summary: string;
+  locationName: string | null;
+  evidence: string | null;
+  paragraphId: string | null;
+  paragraphIndex: number | null;
+}
+
+export interface EntityDossier {
+  entityId: string;
+  entityName: string;
+  category: EntityCategory;
+  role: string;
+  initials: string;
+  upToStoryTime: number;
+  traits: DossierFactItem[];
+  states: DossierFactItem[];
+  claims: DossierClaimItem[];
+  relationships: DossierRelationshipItem[];
+  appearances: DossierAppearanceItem[];
+}
+
+export interface SuggestedEntity {
+  id: string;
+  name: string;
+  category: EntityCategory;
+  sourceParagraphId: string | null;
+  aliases: string[];
+}
 
 export type ManuscriptFontId =
   | 'newsreader'
@@ -29,7 +211,10 @@ export interface TypographySettings {
 export interface GlobalSettings {
   theme: ThemeMode;
   typography: TypographySettings;
+  contradictionThreshold?: number;
 }
+
+export type TimelineOrderMode = 'story' | 'reading';
 
 export interface TimelineFilterState {
   characterIds: string[];
@@ -39,6 +224,92 @@ export interface TimelineFilterState {
   locationId: string;
   povOnly: boolean;
   hideNonMatching: boolean;
+  orderMode?: TimelineOrderMode;
+}
+
+export interface TimelineEventRecord {
+  id: string;
+  title: string;
+  summary: string;
+  storyTime: number;
+  chapterNumber: number;
+  sequenceIndex: number;
+  sceneId: string | null;
+  sceneTitle: string | null;
+  timeMode: SceneTimeMode;
+  paragraphId: string | null;
+  paragraphIndex: number | null;
+  locationId: string | null;
+  locationName: string | null;
+  povEntityId: string | null;
+  povName: string | null;
+  participantIds: string[];
+  participantNames: string[];
+  track: string;
+  color: string;
+  orderIndex: number;
+  origin: 'extracted' | 'user';
+  hasConflict: boolean;
+}
+
+export interface DerivedGraphNode {
+  id: string;
+  name: string;
+  initials: string;
+  role: string;
+  category: EntityCategory;
+  appearanceCount: number;
+  nodeScale: number;
+  status: string;
+  hasOpenIssue: boolean;
+}
+
+export interface DerivedGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  type: string;
+  label: string;
+  directed: boolean;
+  fromStoryTime: number;
+  toStoryTime: number | null;
+  activeFromChapter: number;
+  brokenAtChapter: number | null;
+  revealedAtChapter: number | null;
+  isBroken: boolean;
+  isSecret: boolean;
+  isRevealed: boolean;
+  coOccurrenceCount: number;
+  strength: number;
+  hasOpenIssue: boolean;
+  openIssueIds: string[];
+}
+
+export interface DerivedRelationshipGraph {
+  upToStoryTime: number;
+  nodes: DerivedGraphNode[];
+  edges: DerivedGraphEdge[];
+}
+
+export interface ProjectDeltaPayload {
+  bookId: string;
+  changedIds: {
+    entities: string[];
+    facts: string[];
+    events: string[];
+    relationships: string[];
+    issues: string[];
+  };
+  removedIds?: {
+    events?: string[];
+    relationships?: string[];
+    issues?: string[];
+  };
+  entities?: Record<string, EntityRecord>;
+  events?: WorldEventBeat[];
+  relationships?: RelationshipEdge[];
+  issues?: CanonConflict[];
+  suggestedEntities?: SuggestedEntity[];
 }
 
 export type BinderSectionType =
@@ -59,6 +330,13 @@ export interface SpellingIssue {
   type: 'spelling' | 'grammar';
 }
 
+export type VerificationVerdict =
+  | 'true_contradiction'
+  | 'legit_change'
+  | 'different_entity'
+  | 'figurative'
+  | 'unclear';
+
 export interface CanonConflict {
   id: string;
   sceneId: string;
@@ -74,6 +352,14 @@ export interface CanonConflict {
   proposedValue: string;
   status: ConflictSeverity;
   note?: string;
+  suggestedFix?: string;
+  confidence?: number;
+  verdict?: VerificationVerdict;
+  isMaybe?: boolean;
+  issueSignature?: string;
+  evidenceA?: string;
+  sceneAId?: string | null;
+  paragraphAIndex?: number | null;
 }
 
 export interface SceneItem {
@@ -83,6 +369,8 @@ export interface SceneItem {
   title: string;
   chapterNumber: number;
   sequenceIndex: number;
+  storyTime?: number;
+  timeMode?: SceneTimeMode;
   povCharacterId: string;
   dateline: string;
   epigraph?: string;
@@ -255,6 +543,101 @@ export interface CreateBookInput {
 
 export type ExportFormat = 'markdown' | 'json';
 
+export type ProviderType = 'ollama' | 'openai-compatible' | 'anthropic';
+export type ModelRole = 'extraction' | 'verification' | 'askStory' | 'embeddings';
+
+export interface ProviderConfigPublic {
+  id: string;
+  name: string;
+  type: ProviderType;
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  enabled: boolean;
+}
+
+export interface ProviderConfigInput {
+  id?: string;
+  name: string;
+  type: ProviderType;
+  baseUrl: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  enabled?: boolean;
+}
+
+export interface RoleAssignment {
+  providerId: string;
+  model: string;
+}
+
+export interface ModelsSettingsState {
+  localOnly: boolean;
+  providers: ProviderConfigPublic[];
+  roles: Record<ModelRole, RoleAssignment>;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+}
+
+export interface ProviderHealth {
+  ok: boolean;
+  providerId?: string;
+  latencyMs: number;
+  modelsCount?: number;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface OllamaPullProgress {
+  providerId: string;
+  model: string;
+  status: string;
+  completed?: number;
+  total?: number;
+  percent?: number;
+  done?: boolean;
+  error?: string;
+}
+
+export interface ParagraphSyncItem {
+  pid: string;
+  idx: number;
+  text: string;
+}
+
+export interface SyncParagraphsPayload {
+  bookId: string;
+  sceneId: string;
+  activePid?: string | null;
+  paragraphs: ParagraphSyncItem[];
+}
+
+export type JobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobSummary {
+  id: string;
+  type: string;
+  sceneId?: string;
+  paragraphId?: string;
+  paragraphIdx?: number;
+  status: JobStatus;
+  priority: number;
+  attempts: number;
+  error?: string;
+  createdAt: string;
+}
+
+export interface JobQueueSnapshot {
+  bookId: string;
+  pendingCount: number;
+  runningCount: number;
+  failedCount: number;
+  jobs: JobSummary[];
+}
+
 export interface ExportBookResult {
   ok: boolean;
   canceled?: boolean;
@@ -306,19 +689,137 @@ export interface ElectronAPI {
     load: () => Promise<ProjectPayload>;
     saveScene: (scene: SceneItem) => Promise<{ ok: boolean; savedAt: string }>;
   };
+  models: {
+    getSettings: () => Promise<ModelsSettingsState>;
+    saveProvider: (input: ProviderConfigInput) => Promise<ModelsSettingsState>;
+    deleteProvider: (providerId: string) => Promise<ModelsSettingsState>;
+    setLocalOnly: (localOnly: boolean) => Promise<ModelsSettingsState>;
+    assignRole: (role: ModelRole, assignment: RoleAssignment) => Promise<ModelsSettingsState>;
+    listModels: (providerId: string) => Promise<ModelInfo[]>;
+    testConnection: (providerId: string) => Promise<ProviderHealth>;
+    checkActiveHealth: () => Promise<ProviderHealth>;
+    pullOllamaModel: (
+      providerId: string,
+      model: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+    onPullProgress: (cb: (progress: OllamaPullProgress) => void) => () => void;
+  };
+  jobs: {
+    syncParagraphs: (payload: SyncParagraphsPayload) => Promise<JobQueueSnapshot>;
+    rescanChapter: (bookId: string, chapterNumber: number) => Promise<JobQueueSnapshot>;
+    rescanBook: (bookId: string) => Promise<JobQueueSnapshot>;
+    getStatus: (bookId: string) => Promise<JobQueueSnapshot>;
+    onStatusChanged: (cb: (snapshot: JobQueueSnapshot) => void) => () => void;
+  };
+  storyTime: {
+    placeScene: (
+      bookId: string,
+      sceneId: string,
+      mode: SceneTimeMode,
+      anchor?: StoryTimeAnchor
+    ) => Promise<StoryTimeOrderItem[]>;
+    getStoryTimeOrder: (bookId: string) => Promise<StoryTimeOrderItem[]>;
+    getStateAt: (
+      bookId: string,
+      entityId: string,
+      storyTime: number
+    ) => Promise<EntityStateSnapshot>;
+    onTimeSuggestion: (cb: (suggestion: SceneTimeSuggestion) => void) => () => void;
+  };
+  entities: {
+    getSuggested: (bookId: string) => Promise<SuggestedEntity[]>;
+    confirmSuggested: (bookId: string, entityId: string) => Promise<SuggestedEntity[]>;
+    mergeSuggested: (
+      bookId: string,
+      suggestedId: string,
+      targetEntityId: string
+    ) => Promise<SuggestedEntity[]>;
+    ignoreSuggested: (bookId: string, entityId: string) => Promise<SuggestedEntity[]>;
+    onSuggestedChanged: (
+      cb: (payload: { bookId: string; suggested: SuggestedEntity[] }) => void
+    ) => () => void;
+  };
+  facts: {
+    getRegistry: () => Promise<AttributeRegistryConfig>;
+    saveRegistry: (config: AttributeRegistryConfig) => Promise<AttributeRegistryConfig>;
+    resetRegistry: () => Promise<AttributeRegistryConfig>;
+    getStateAt: (
+      bookId: string,
+      entityId: string,
+      storyTime: number
+    ) => Promise<EntityStateSnapshot>;
+    getEntityDossier: (
+      bookId: string,
+      entityId: string,
+      upToStoryTime: number
+    ) => Promise<EntityDossier | null>;
+    upsertFact: (bookId: string, input: UpsertFactInput) => Promise<{ id: string }>;
+  };
   canon: {
+    getIssues: (bookId: string) => Promise<CanonConflict[]>;
     updateState: (payload: {
+      bookId?: string;
       entityId: string;
       attribute: string;
       newValue: string;
       fromChapter: number;
       sceneId: string;
       paragraphIndex: number;
-    }) => Promise<{ ok: boolean }>;
+    }) => Promise<{ ok: boolean; issues?: CanonConflict[] }>;
     resolveConflict: (payload: {
+      bookId?: string;
       conflictId: string;
-      resolution: 'update-canon' | 'fix-text' | 'disguise';
-    }) => Promise<{ ok: boolean }>;
+      resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
+    }) => Promise<{ ok: boolean; issues?: CanonConflict[] }>;
+    onIssuesChanged: (
+      cb: (payload: { bookId: string; issues: CanonConflict[] }) => void
+    ) => () => void;
+  };
+  timeline: {
+    queryEvents: (
+      bookId: string,
+      filter: Partial<TimelineFilterState>
+    ) => Promise<TimelineEventRecord[]>;
+    addManualEvent: (
+      bookId: string,
+      input: {
+        chapterNumber: number;
+        title: string;
+        summary: string;
+        track?: string;
+        sceneId?: string;
+        locationId?: string | null;
+        participantIds?: string[];
+      }
+    ) => Promise<TimelineEventRecord>;
+    updateEvent: (
+      bookId: string,
+      eventId: string,
+      patch: {
+        chapterNumber?: number;
+        title?: string;
+        summary?: string;
+        track?: string;
+        sceneId?: string | null;
+        locationId?: string | null;
+        participantIds?: string[];
+      }
+    ) => Promise<TimelineEventRecord | null>;
+    reorderEvents: (
+      bookId: string,
+      draggedId: string,
+      targetId: string,
+      orderMode?: TimelineOrderMode
+    ) => Promise<TimelineEventRecord[]>;
+  };
+  graph: {
+    getDerived: (
+      bookId: string,
+      upToStoryTime: number
+    ) => Promise<DerivedRelationshipGraph>;
+  };
+  delta: {
+    onProjectDelta: (cb: (delta: ProjectDeltaPayload) => void) => () => void;
   };
   ai: {
     analyzeParagraph: (payload: AnalyzeParagraphPayload) => Promise<AnalyzeParagraphResult>;

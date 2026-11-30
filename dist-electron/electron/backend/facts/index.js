@@ -1,0 +1,16 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.upsertFact = exports.isCanonFact = exports.getStateAt = exports.getEntityDossier = exports.resolveCanonicalAttributeKey = exports.resolveAttributeDefinition = exports.normalizeValue = exports.DEFAULT_ATTRIBUTE_REGISTRY = exports.AttributeRegistryStore = exports.AttributeRegistryConfigSchema = exports.AttributeDefinitionSchema = void 0;
+var attributeRegistry_1 = require("./attributeRegistry");
+Object.defineProperty(exports, "AttributeDefinitionSchema", { enumerable: true, get: function () { return attributeRegistry_1.AttributeDefinitionSchema; } });
+Object.defineProperty(exports, "AttributeRegistryConfigSchema", { enumerable: true, get: function () { return attributeRegistry_1.AttributeRegistryConfigSchema; } });
+Object.defineProperty(exports, "AttributeRegistryStore", { enumerable: true, get: function () { return attributeRegistry_1.AttributeRegistryStore; } });
+Object.defineProperty(exports, "DEFAULT_ATTRIBUTE_REGISTRY", { enumerable: true, get: function () { return attributeRegistry_1.DEFAULT_ATTRIBUTE_REGISTRY; } });
+Object.defineProperty(exports, "normalizeValue", { enumerable: true, get: function () { return attributeRegistry_1.normalizeValue; } });
+Object.defineProperty(exports, "resolveAttributeDefinition", { enumerable: true, get: function () { return attributeRegistry_1.resolveAttributeDefinition; } });
+Object.defineProperty(exports, "resolveCanonicalAttributeKey", { enumerable: true, get: function () { return attributeRegistry_1.resolveCanonicalAttributeKey; } });
+var factStore_1 = require("./factStore");
+Object.defineProperty(exports, "getEntityDossier", { enumerable: true, get: function () { return factStore_1.getEntityDossier; } });
+Object.defineProperty(exports, "getStateAt", { enumerable: true, get: function () { return factStore_1.getStateAt; } });
+Object.defineProperty(exports, "isCanonFact", { enumerable: true, get: function () { return factStore_1.isCanonFact; } });
+Object.defineProperty(exports, "upsertFact", { enumerable: true, get: function () { return factStore_1.upsertFact; } });

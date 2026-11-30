@@ -1,9 +1,25 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, Search, X } from 'lucide-react';
+import { factsBridge } from '@/services/factsBridge';
+import { jobsBridge } from '@/services/jobsBridge';
 import { useStudioStore } from '@/store/useStudioStore';
+import type { EntityDossier, SceneItem } from '@/types/studio';
+
+function computeUpToStoryTime(
+  scenes: Record<string, SceneItem>,
+  scrubChapter: number
+): number {
+  const times = Object.values(scenes)
+    .filter(
+      (s) => s.chapterNumber <= scrubChapter && s.timeMode !== 'flashforward'
+    )
+    .map((s) => s.storyTime ?? s.chapterNumber * 1000 + s.sequenceIndex);
+  return Math.max(scrubChapter * 1000 + 999, ...times);
+}
 
 export const EntityDossierDrawer: React.FC = () => {
   const {
+    currentBookId,
     selectedDossierEntityId,
     closeEntityDossier,
     openEntityDossier,
@@ -11,6 +27,7 @@ export const EntityDossierDrawer: React.FC = () => {
     setDossierSubTab,
     entities,
     relationships,
+    scenes,
     scrubChapter,
     jumpToCitation,
     selectScene,
@@ -21,12 +38,49 @@ export const EntityDossierDrawer: React.FC = () => {
 
   const [charQuery, setCharQuery] = useState('');
   const [isAsking, setIsAsking] = useState(false);
+  const [dossier, setDossier] = useState<EntityDossier | null>(null);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const entity = selectedDossierEntityId
     ? entities[selectedDossierEntityId]
     : undefined;
 
-  const entityRelationships = useMemo(() => {
+  const upToStoryTime = useMemo(
+    () => computeUpToStoryTime(scenes, scrubChapter),
+    [scenes, scrubChapter]
+  );
+
+  useEffect(() => {
+    if (!currentBookId || !selectedDossierEntityId) {
+      setDossier(null);
+      return;
+    }
+
+    let cancelled = false;
+    factsBridge
+      .getEntityDossier(currentBookId, selectedDossierEntityId, upToStoryTime)
+      .then((res) => {
+        if (!cancelled) setDossier(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDossier(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBookId, selectedDossierEntityId, upToStoryTime, refreshNonce]);
+
+  useEffect(() => {
+    if (!currentBookId || !selectedDossierEntityId) return;
+    return jobsBridge.onStatusChanged((snap) => {
+      if (snap.bookId === currentBookId && snap.runningCount === 0) {
+        setRefreshNonce((n) => n + 1);
+      }
+    });
+  }, [currentBookId, selectedDossierEntityId]);
+
+  const legacyRelationships = useMemo(() => {
     if (!entity) return [];
     return relationships
       .filter(
@@ -45,6 +99,10 @@ export const EntityDossierDrawer: React.FC = () => {
           otherName: other?.name || otherId,
           label: isBroken ? `${r.label} (broken)` : r.label,
           isBroken,
+          evidence: '',
+          sceneId: null as string | null,
+          chapterNumber: r.activeFromChapter as number | null,
+          paragraphIndex: null as number | null,
         };
       });
   }, [entity, relationships, entities, scrubChapter]);
@@ -59,8 +117,13 @@ export const EntityDossierDrawer: React.FC = () => {
     return keys.length > 0 ? record[keys[0]] : fallback;
   };
 
-  const currentStatus = getLatestAtChapter(entity.statusByChapter, 'alive');
-  const currentLocation = getLatestAtChapter(entity.locationByChapter, 'Unknown');
+  const dossierStatus = dossier?.states.find((s) => s.attribute === 'status')?.value;
+  const dossierLocation = dossier?.states.find((s) => s.attribute === 'location')?.value;
+
+  const currentStatus =
+    dossierStatus || getLatestAtChapter(entity.statusByChapter, 'alive');
+  const currentLocation =
+    dossierLocation || getLatestAtChapter(entity.locationByChapter, 'Unknown');
   const currentInventory = getLatestAtChapter(entity.inventoryByChapter, []);
   const currentGoal = getLatestAtChapter(entity.activeGoalByChapter, 'None recorded');
 
@@ -70,34 +133,80 @@ export const EntityDossierDrawer: React.FC = () => {
 
   const secretsUnknown = getLatestAtChapter(entity.secretsUnknownByChapter, []);
 
-  // Build key traits with the chapter where each was established or updated
-  const traitEntries = Object.entries(entity.baseAttributes).map(([attr, baseVal]) => {
-    const relevantChanges = entity.traitChanges
-      .filter((tc) => tc.attribute === attr && tc.chapterNumber <= scrubChapter)
-      .sort((a, b) => b.chapterNumber - a.chapterNumber);
-    const latest = relevantChanges[0];
-    if (latest) {
-      return {
-        attribute: attr,
-        value: latest.verified || latest.chapterNumber === scrubChapter ? latest.newValue : baseVal,
-        establishedChapter: latest.chapterNumber,
-        previousValue: latest.previousValue !== '—' ? latest.previousValue : undefined,
-        unverified: !latest.verified,
-      };
-    }
-    const firstChapter = entity.appearances[0]?.chapterNumber ?? 1;
-    return {
-      attribute: attr,
-      value: baseVal,
-      establishedChapter: firstChapter,
-      previousValue: undefined,
-      unverified: false,
-    };
-  });
+  // Real SQLite traits/states/relationships/appearances when dossier is loaded; fallback cleanly for non-IPC mode
+  const traitEntries = dossier
+    ? dossier.traits
+    : Object.entries(entity.baseAttributes).map(([attr, baseVal], idx) => {
+        const relevantChanges = entity.traitChanges
+          .filter((tc) => tc.attribute === attr && tc.chapterNumber <= scrubChapter)
+          .sort((a, b) => b.chapterNumber - a.chapterNumber);
+        const latest = relevantChanges[0];
+        return {
+          id: `legacy-trait-${idx}`,
+          attribute: attr,
+          attributeLabel: attr,
+          kind: 'trait' as const,
+          cardinality: 'single' as const,
+          value: latest
+            ? latest.verified || latest.chapterNumber === scrubChapter
+              ? latest.newValue
+              : baseVal
+            : baseVal,
+          valueNorm: baseVal.toLowerCase(),
+          certainty: 'stated' as const,
+          claimedById: null,
+          claimedByName: null,
+          scope: 'permanent' as const,
+          status: 'active' as const,
+          storyTime: 1000,
+          evidence: '',
+          sceneId: latest?.sceneId ?? null,
+          chapterNumber:
+            latest?.chapterNumber ?? entity.appearances[0]?.chapterNumber ?? 1,
+          sceneTitle: null,
+          paragraphId: null,
+          paragraphIndex: latest?.paragraphIndex ?? null,
+        };
+      });
 
-  const appearancesUpToScrub = entity.appearances.filter(
-    (a) => a.chapterNumber <= scrubChapter
-  );
+  const stateEntries = dossier ? dossier.states : [];
+  const claimEntries = dossier ? dossier.claims : [];
+
+  const displayRelationships = dossier
+    ? dossier.relationships.map((r) => ({
+        id: r.id,
+        otherId: r.otherId,
+        otherName: r.otherName,
+        label: r.isBroken ? `${r.label} (broken)` : r.label,
+        isBroken: r.isBroken,
+        evidence: r.evidence,
+        sceneId: r.sceneId,
+        chapterNumber: r.chapterNumber,
+        paragraphIndex: r.paragraphIndex,
+      }))
+    : legacyRelationships;
+
+  const appearancesUpToScrub = dossier
+    ? dossier.appearances.map((a) => ({
+        sceneId: a.sceneId,
+        chapterNumber: a.chapterNumber,
+        sceneTitle: a.sceneTitle,
+        actionSummary: a.summary || a.evidence || '',
+        locationName: a.locationName || '',
+        evidence: a.evidence,
+        paragraphIndex: a.paragraphIndex,
+      }))
+    : entity.appearances
+        .filter((a) => a.chapterNumber <= scrubChapter)
+        .map((a) => ({
+          sceneId: a.sceneId,
+          chapterNumber: a.chapterNumber,
+          sceneTitle: a.sceneTitle,
+          actionSummary: a.actionSummary,
+          locationName: a.locationName,
+          evidence: null as string | null,
+          paragraphIndex: null as number | null,
+        }));
 
   const charLoreEntries = loreHistory.filter(
     (e) => e.characterScopeId === entity.id
@@ -116,6 +225,20 @@ export const EntityDossierDrawer: React.FC = () => {
     setIsAsking(true);
     await askLore(qText.trim(), entity.id);
     setIsAsking(false);
+  };
+
+  const handleChapterJump = (
+    sceneId: string | null,
+    paragraphIndex: number | null
+  ) => {
+    if (!sceneId) return;
+    if (paragraphIndex !== null && paragraphIndex !== undefined) {
+      jumpToCitation(sceneId, paragraphIndex);
+    } else {
+      selectScene(sceneId);
+      setActiveTab('write');
+    }
+    closeEntityDossier();
   };
 
   return (
@@ -179,88 +302,229 @@ export const EntityDossierDrawer: React.FC = () => {
           {/* Key Traits */}
           <section className="space-y-2">
             <h3 className="text-sm font-semibold text-text">Key traits</h3>
-            <div className="divide-y divide-border">
-              {traitEntries.map((trait) => (
-                <div
-                  key={trait.attribute}
-                  className="py-2 flex items-baseline justify-between gap-4 text-sm"
-                >
-                  <span className="text-text-muted">{trait.attribute}</span>
-                  <div className="text-right">
-                    <span className="font-medium text-text">{trait.value}</span>
-                    <span className="ml-2 text-xs text-text-muted tabular-nums">
-                      Ch. {trait.establishedChapter}
-                      {trait.unverified ? ' (unverified)' : ''}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {/* Relationships */}
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-text">Relationships</h3>
-            {entityRelationships.length === 0 ? (
+            {traitEntries.length === 0 ? (
               <p className="text-xs text-text-muted">
-                No relationships recorded up to Chapter {scrubChapter}.
+                No permanent traits recorded yet.
               </p>
             ) : (
               <div className="divide-y divide-border">
-                {entityRelationships.map((rel) => (
-                  <button
-                    key={rel.id}
-                    type="button"
-                    onClick={() => openEntityDossier(rel.otherId)}
-                    className="w-full py-2 flex items-center justify-between gap-3 text-left text-sm hover:bg-surface/60 rounded-control px-1 transition-colors duration-ui"
-                  >
-                    <span className="text-text font-medium">{rel.otherName}</span>
-                    <span
-                      className={`text-xs ${
-                        rel.isBroken ? 'text-danger' : 'text-text-muted'
-                      }`}
-                    >
-                      {rel.label}
-                    </span>
-                  </button>
+                {traitEntries.map((trait) => (
+                  <div key={trait.id} className="py-2 space-y-1 text-sm">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span className="text-text-muted">
+                        {trait.attributeLabel}
+                      </span>
+                      <div className="text-right">
+                        <span className="font-medium text-text">
+                          {trait.value}
+                        </span>
+                        {trait.chapterNumber !== null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleChapterJump(
+                                trait.sceneId,
+                                trait.paragraphIndex
+                              )
+                            }
+                            disabled={!trait.sceneId}
+                            className="ml-2 text-xs text-accent hover:underline disabled:text-text-muted disabled:no-underline tabular-nums"
+                          >
+                            Ch. {trait.chapterNumber}
+                            {trait.paragraphIndex ? ` · ¶${trait.paragraphIndex}` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {trait.evidence && (
+                      <p className="text-xs text-text-muted italic truncate">
+                        “{trait.evidence}”
+                      </p>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
           </section>
 
-          {/* Goal, Inventory & Secrets */}
-          <section className="space-y-3">
+          {/* States & Mutable Facts at Scrub Chapter */}
+          <section className="space-y-2">
             <h3 className="text-sm font-semibold text-text">
               Status at Chapter {scrubChapter}
             </h3>
-            <div className="space-y-2 text-sm">
-              <div>
-                <span className="text-text-muted">Current goal: </span>
-                <span className="text-text">{currentGoal}</span>
+
+            {stateEntries.length > 0 ? (
+              <div className="divide-y divide-border">
+                {stateEntries.map((st) => (
+                  <div key={st.id} className="py-2 space-y-1 text-sm">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span className="text-text-muted">{st.attributeLabel}</span>
+                      <div className="text-right">
+                        <span
+                          className={`font-medium ${
+                            st.isTerminal ? 'text-danger' : 'text-text'
+                          }`}
+                        >
+                          {st.value}
+                        </span>
+                        {st.chapterNumber !== null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleChapterJump(st.sceneId, st.paragraphIndex)
+                            }
+                            disabled={!st.sceneId}
+                            className="ml-2 text-xs text-accent hover:underline disabled:text-text-muted disabled:no-underline tabular-nums"
+                          >
+                            Ch. {st.chapterNumber}
+                            {st.paragraphIndex ? ` · ¶${st.paragraphIndex}` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {st.evidence && (
+                      <p className="text-xs text-text-muted italic truncate">
+                        “{st.evidence}”
+                      </p>
+                    )}
+                  </div>
+                ))}
               </div>
-              <div>
-                <span className="text-text-muted">Carrying: </span>
-                <span className="text-text">
-                  {currentInventory.length > 0
-                    ? currentInventory.join(', ')
-                    : 'Nothing noted'}
-                </span>
-              </div>
-              {secretsKnown.length > 0 && (
+            ) : (
+              <div className="space-y-2 text-sm">
                 <div>
-                  <span className="text-text-muted">Knows: </span>
+                  <span className="text-text-muted">Current goal: </span>
+                  <span className="text-text">{currentGoal}</span>
+                </div>
+                <div>
+                  <span className="text-text-muted">Carrying: </span>
                   <span className="text-text">
-                    {Array.from(new Set(secretsKnown)).join('; ')}
+                    {currentInventory.length > 0
+                      ? currentInventory.join(', ')
+                      : 'Nothing noted'}
                   </span>
                 </div>
-              )}
-              {secretsUnknown.length > 0 && (
-                <div>
-                  <span className="text-text-muted">Does not know yet: </span>
-                  <span className="text-text">{secretsUnknown.join('; ')}</span>
-                </div>
-              )}
-            </div>
+              </div>
+            )}
+
+            {secretsKnown.length > 0 && (
+              <div className="text-sm pt-1">
+                <span className="text-text-muted">Knows: </span>
+                <span className="text-text">
+                  {Array.from(new Set(secretsKnown)).join('; ')}
+                </span>
+              </div>
+            )}
+            {secretsUnknown.length > 0 && (
+              <div className="text-sm">
+                <span className="text-text-muted">Does not know yet: </span>
+                <span className="text-text">{secretsUnknown.join('; ')}</span>
+              </div>
+            )}
+          </section>
+
+          {/* Claims & Beliefs ("What X says" — non-canon, excluded from contradiction checks) */}
+          {claimEntries.length > 0 && (
+            <section className="space-y-2">
+              <h3 className="text-sm font-semibold text-text">
+                What others say
+              </h3>
+              <div className="divide-y divide-border">
+                {claimEntries.map((claim) => (
+                  <div key={claim.id} className="py-2 space-y-1 text-sm">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="text-text-muted">
+                        {claim.claimedByName}: {claim.attributeLabel}
+                      </span>
+                      <div className="text-right">
+                        <span className="font-medium text-text">
+                          {claim.value}
+                        </span>
+                        {claim.chapterNumber !== null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleChapterJump(
+                                claim.sceneId,
+                                claim.paragraphIndex
+                              )
+                            }
+                            disabled={!claim.sceneId}
+                            className="ml-2 text-xs text-accent hover:underline disabled:text-text-muted disabled:no-underline tabular-nums"
+                          >
+                            Ch. {claim.chapterNumber}
+                            {claim.paragraphIndex ? ` · ¶${claim.paragraphIndex}` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {claim.evidence && (
+                      <p className="text-xs text-text-muted italic truncate">
+                        “{claim.evidence}”
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Relationships */}
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-text">Relationships</h3>
+            {displayRelationships.length === 0 ? (
+              <p className="text-xs text-text-muted">
+                No relationships recorded up to Chapter {scrubChapter}.
+              </p>
+            ) : (
+              <div className="divide-y divide-border">
+                {displayRelationships.map((rel) => (
+                  <div
+                    key={rel.id}
+                    className="py-2 space-y-1 px-1 hover:bg-surface/60 rounded-control transition-colors duration-ui"
+                  >
+                    <div className="flex items-center justify-between gap-3 text-sm">
+                      <button
+                        type="button"
+                        onClick={() => openEntityDossier(rel.otherId)}
+                        className="text-text font-medium hover:underline text-left"
+                      >
+                        {rel.otherName}
+                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-xs ${
+                            rel.isBroken ? 'text-danger' : 'text-text-muted'
+                          }`}
+                        >
+                          {rel.label}
+                        </span>
+                        {rel.chapterNumber !== null && rel.sceneId && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleChapterJump(
+                                rel.sceneId,
+                                rel.paragraphIndex
+                              )
+                            }
+                            className="text-xs text-accent hover:underline tabular-nums"
+                          >
+                            Ch. {rel.chapterNumber}
+                            {rel.paragraphIndex ? ` · ¶${rel.paragraphIndex}` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {rel.evidence && (
+                      <p className="text-xs text-text-muted italic truncate">
+                        “{rel.evidence}”
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Appearances List */}
@@ -276,11 +540,9 @@ export const EntityDossierDrawer: React.FC = () => {
                   <button
                     key={app.sceneId}
                     type="button"
-                    onClick={() => {
-                      selectScene(app.sceneId);
-                      setActiveTab('write');
-                      closeEntityDossier();
-                    }}
+                    onClick={() =>
+                      handleChapterJump(app.sceneId, app.paragraphIndex)
+                    }
                     className="w-full text-left py-2.5 px-1 hover:bg-surface/60 rounded-control transition-colors duration-ui"
                   >
                     <div className="flex items-center justify-between text-sm font-medium text-text tabular-nums">
@@ -289,9 +551,16 @@ export const EntityDossierDrawer: React.FC = () => {
                       </span>
                       <ArrowUpRight className="w-4 h-4 text-text-muted" strokeWidth={1.5} />
                     </div>
-                    <p className="text-xs text-text-muted mt-0.5">
-                      {app.actionSummary}
-                    </p>
+                    {app.actionSummary && (
+                      <p className="text-xs text-text-muted mt-0.5">
+                        {app.actionSummary}
+                      </p>
+                    )}
+                    {app.evidence && (
+                      <p className="text-xs text-text-muted italic truncate mt-0.5">
+                        “{app.evidence}”
+                      </p>
+                    )}
                   </button>
                 ))}
               </div>

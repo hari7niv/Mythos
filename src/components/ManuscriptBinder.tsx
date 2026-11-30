@@ -127,6 +127,22 @@ export const ManuscriptBinder: React.FC = () => {
     setEditingNodeId(null);
   };
 
+  const countNodeIssues = (node: BinderNode): number => {
+    const collectScenes = (n: BinderNode): string[] => {
+      const ids: string[] = [];
+      if (n.sceneId) ids.push(n.sceneId);
+      if (n.children) n.children.forEach((ch) => ids.push(...collectScenes(ch)));
+      return ids;
+    };
+    const sceneSet = new Set(collectScenes(node));
+    return conflicts.filter(
+      (c) =>
+        sceneSet.has(c.sceneId) &&
+        c.status === 'contradiction' &&
+        !c.isMaybe
+    ).length;
+  };
+
   const renderNode = (node: BinderNode, depth = 0) => {
     const isFolder = node.type !== 'scene';
     const scene = node.sceneId ? scenes[node.sceneId] : undefined;
@@ -139,8 +155,13 @@ export const ManuscriptBinder: React.FC = () => {
     const hasConflict =
       scene &&
       conflicts.some(
-        (c) => c.sceneId === scene.id && c.status === 'contradiction'
+        (c) =>
+          c.sceneId === scene.id &&
+          c.status === 'contradiction' &&
+          !c.isMaybe
       );
+    const chapterIssueCount =
+      node.type === 'chapter' ? countNodeIssues(node) : 0;
 
     const padClass = DEPTH_PADDING[Math.min(depth, DEPTH_PADDING.length - 1)];
     const displayTitle =
@@ -250,6 +271,14 @@ export const ManuscriptBinder: React.FC = () => {
                   className="w-1.5 h-1.5 rounded-full bg-danger shrink-0"
                   title="Continuity issue in this scene"
                 />
+              )}
+              {chapterIssueCount > 0 && (
+                <span
+                  className="px-1.5 py-0.5 rounded-control bg-surface text-xs font-medium text-danger tabular-nums shrink-0"
+                  title={`${chapterIssueCount} continuity ${chapterIssueCount === 1 ? 'issue' : 'issues'}`}
+                >
+                  {chapterIssueCount}
+                </span>
               )}
             </button>
           )}

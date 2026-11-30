@@ -1,0 +1,115 @@
+import fs from 'fs';
+import path from 'path';
+
+export interface SecretCipher {
+  isAvailable(): boolean;
+  encrypt(plainText: string): string;
+  decrypt(cipherText: string): string;
+}
+
+interface SecretsFilePayload {
+  version: 1;
+  encrypted: boolean;
+  keys: Record<string, string>;
+}
+
+export function maskApiKey(key: string | null | undefined): string | null {
+  if (!key || key.trim().length === 0) return null;
+  const trimmed = key.trim();
+  if (trimmed.length <= 8) {
+    return '••••••••';
+  }
+  const prefix = trimmed.slice(0, 3);
+  const suffix = trimmed.slice(-4);
+  return `${prefix}••••${suffix}`;
+}
+
+/**
+ * Stores API keys encrypted via Electron safeStorage in a dedicated file
+ * (<userData>/mythos-secrets.json), never inside the book SQLite database
+ * and never exposed in plain text over IPC.
+ */
+export class SecretsStore {
+  private readonly filePath: string;
+  private readonly cipher: SecretCipher;
+
+  constructor(userDataPath: string, cipher: SecretCipher) {
+    this.filePath = path.join(userDataPath, 'mythos-secrets.json');
+    this.cipher = cipher;
+  }
+
+  private readRaw(): SecretsFilePayload {
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<SecretsFilePayload>;
+      return {
+        version: 1,
+        encrypted: Boolean(parsed.encrypted),
+        keys: parsed.keys || {},
+      };
+    } catch {
+      return { version: 1, encrypted: this.cipher.isAvailable(), keys: {} };
+    }
+  }
+
+  private writeRaw(payload: SecretsFilePayload): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+    fs.renameSync(tmp, this.filePath);
+  }
+
+  setSecret(providerId: string, plainApiKey: string): void {
+    const data = this.readRaw();
+    if (!this.cipher.isAvailable()) {
+      throw new Error('OS keychain encryption (safeStorage) is unavailable.');
+    }
+    data.encrypted = true;
+    data.keys[providerId] = this.cipher.encrypt(plainApiKey);
+    this.writeRaw(data);
+  }
+
+  getSecret(providerId: string): string | null {
+    const data = this.readRaw();
+    const encoded = data.keys[providerId];
+    if (!encoded) return null;
+    if (!this.cipher.isAvailable()) return null;
+    try {
+      return this.cipher.decrypt(encoded);
+    } catch {
+      return null;
+    }
+  }
+
+  deleteSecret(providerId: string): void {
+    const data = this.readRaw();
+    if (!(providerId in data.keys)) return;
+    delete data.keys[providerId];
+    this.writeRaw(data);
+  }
+
+  getAllDecrypted(): Record<string, string> {
+    const data = this.readRaw();
+    const out: Record<string, string> = {};
+    if (!this.cipher.isAvailable()) return out;
+    for (const [id, enc] of Object.entries(data.keys)) {
+      try {
+        out[id] = this.cipher.decrypt(enc);
+      } catch {
+        // Skip unreadable secret
+      }
+    }
+    return out;
+  }
+
+  getMaskedSummary(providerId: string): {
+    hasApiKey: boolean;
+    maskedApiKey: string | null;
+  } {
+    const plain = this.getSecret(providerId);
+    return {
+      hasApiKey: Boolean(plain),
+      maskedApiKey: maskApiKey(plain),
+    };
+  }
+}

@@ -13,9 +13,15 @@ import type { ThemeMode, ViewTab } from '@/types/studio';
 
 interface TopBarProps {
   onOpenTypography?: () => void;
+  onOpenModels?: () => void;
+  onOpenAttributes?: () => void;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({ onOpenTypography }) => {
+export const TopBar: React.FC<TopBarProps> = ({
+  onOpenTypography,
+  onOpenModels,
+  onOpenAttributes,
+}) => {
   const {
     screen,
     returnToLibrary,
@@ -251,6 +257,34 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenTypography }) => {
 
                   <div className="my-1 border-t border-border" />
                 </>
+              )}
+
+              {onOpenModels && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenModels();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                >
+                  <span>Models</span>
+                  <span className="text-xs text-text-muted">Providers & roles</span>
+                </button>
+              )}
+
+              {onOpenAttributes && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenAttributes();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                >
+                  <span>Attributes</span>
+                  <span className="text-xs text-text-muted">Traits, states & synonyms</span>
+                </button>
               )}
 
               {/* Theme selector */}

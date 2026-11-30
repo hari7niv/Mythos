@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { TopBar } from '@/components/TopBar';
 import { LibraryView } from '@/components/LibraryView';
 import { ManuscriptBinder } from '@/components/ManuscriptBinder';
@@ -8,7 +8,12 @@ import { TimelineView } from '@/components/TimelineView';
 import { CharacterGraphView } from '@/components/CharacterGraphView';
 import { EntityDossierDrawer } from '@/components/EntityDossierDrawer';
 import { CommandPalette } from '@/components/CommandPalette';
+import { ModelsSettingsModal } from '@/components/ModelsSettingsModal';
+import { AttributeRegistryModal } from '@/components/AttributeRegistryModal';
+import { modelsBridge } from '@/services/modelsBridge';
+import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { useStudioStore } from '@/store/useStudioStore';
+import type { ProviderHealth } from '@/types/studio';
 
 export const App: React.FC = () => {
   const {
@@ -32,11 +37,25 @@ export const App: React.FC = () => {
 
   const draggingLeft = useRef(false);
   const [typographyOpen, setTypographyOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [attributesOpen, setAttributesOpen] = useState(false);
+  const [modelHealth, setModelHealth] = useState<ProviderHealth | null>(null);
 
-  // Load local library & global settings on startup
+  const refreshModelHealth = useCallback(() => {
+    modelsBridge
+      .checkActiveHealth()
+      .then(setModelHealth)
+      .catch(() => {});
+  }, []);
+
+  // Load local library, global settings, initial model health, and live delta subscription
   useEffect(() => {
     initLibrary();
-  }, [initLibrary]);
+    refreshModelHealth();
+    return timelineGraphBridge.onProjectDelta((delta) => {
+      useStudioStore.getState().applyProjectDelta(delta);
+    });
+  }, [initLibrary, refreshModelHealth]);
 
   // Save on window blur or unload so edits are never lost
   useEffect(() => {
@@ -119,6 +138,8 @@ export const App: React.FC = () => {
           setActiveTab('write');
           setTypographyOpen(true);
         }}
+        onOpenModels={() => setModelsOpen(true)}
+        onOpenAttributes={() => setAttributesOpen(true)}
       />
 
       {screen === 'library' ? (
@@ -148,6 +169,8 @@ export const App: React.FC = () => {
               <BookEditor
                 typographyOpen={typographyOpen}
                 setTypographyOpen={setTypographyOpen}
+                modelHealth={modelHealth}
+                onOpenModels={() => setModelsOpen(true)}
               />
             </>
           )}
@@ -176,6 +199,18 @@ export const App: React.FC = () => {
       )}
 
       <CommandPalette />
+      <ModelsSettingsModal
+        open={modelsOpen}
+        onClose={() => {
+          setModelsOpen(false);
+          refreshModelHealth();
+        }}
+        onHealthUpdated={setModelHealth}
+      />
+      <AttributeRegistryModal
+        open={attributesOpen}
+        onClose={() => setAttributesOpen(false)}
+      />
     </div>
   );
 };

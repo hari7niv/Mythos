@@ -1,7 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { GripVertical, Plus, Search, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { GripVertical, Pencil, Plus, Search, X } from 'lucide-react';
+import { defaultStoryTime } from '@/services/storyTimeBridge';
+import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { useStudioStore } from '@/store/useStudioStore';
-import type { SceneItem, WorldEventBeat } from '@/types/studio';
+import type { SceneItem, TimelineEventRecord, WorldEventBeat } from '@/types/studio';
 
 interface TimelineRow {
   id: string;
@@ -10,8 +12,12 @@ interface TimelineRow {
   label: string;
   meta: string;
   sceneId?: string;
+  paragraphIndex?: number | null;
   hasConflict?: boolean;
   matches: boolean;
+  origin?: 'extracted' | 'user';
+  rawTitle?: string;
+  rawSummary?: string;
 }
 
 interface ChapterGroup {
@@ -22,30 +28,71 @@ interface ChapterGroup {
 
 export const TimelineView: React.FC = () => {
   const {
+    currentBookId,
     scenes,
     entities,
     worldEvents,
     conflicts,
     totalChapters,
     timelineFilters,
+    projectDeltaNonce,
     setTimelineFilters,
     clearTimelineFilters,
     addTimelineEvent,
+    updateTimelineEvent,
     reorderTimelineEvents,
     selectScene,
+    jumpToCitation,
     setActiveTab,
   } = useStudioStore();
 
   const [charSearch, setCharSearch] = useState('');
   const [addEventOpen, setAddEventOpen] = useState(false);
+  const [editingEventId, setEditingEventId] = useState<string | null>(null);
   const [evChapter, setEvChapter] = useState(1);
   const [evTitle, setEvTitle] = useState('');
   const [evSummary, setEvSummary] = useState('');
   const [evSceneId, setEvSceneId] = useState('');
   const titleInputRef = useRef<HTMLInputElement>(null);
 
+  const [dbEventsAll, setDbEventsAll] = useState<TimelineEventRecord[] | null>(null);
+  const [dbMatchedEventIds, setDbMatchedEventIds] = useState<Set<string> | null>(null);
+
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const orderMode = timelineFilters.orderMode || 'story';
+
+  useEffect(() => {
+    if (!currentBookId || !window.electronAPI?.timeline?.queryEvents) {
+      setDbEventsAll(null);
+      setDbMatchedEventIds(null);
+      return;
+    }
+
+    let cancelled = false;
+    Promise.all([
+      timelineGraphBridge.queryTimelineEvents(currentBookId, { orderMode }),
+      timelineGraphBridge.queryTimelineEvents(currentBookId, timelineFilters),
+    ])
+      .then(([allList, matchedList]) => {
+        if (cancelled) return;
+        setDbEventsAll(allList);
+        setDbMatchedEventIds(
+          matchedList ? new Set(matchedList.map((e) => e.id)) : null
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDbEventsAll(null);
+          setDbMatchedEventIds(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBookId, timelineFilters, orderMode, projectDeltaNonce, worldEvents]);
 
   const characters = useMemo(
     () => Object.values(entities).filter((e) => e.category === 'character'),
@@ -132,100 +179,197 @@ export const TimelineView: React.FC = () => {
   };
 
   const { groups, totalCount, matchingCount } = useMemo(() => {
-    const orderedScenes = Object.values(scenes).sort(
-      (a, b) => a.sequenceIndex - b.sequenceIndex
+    const getSceneTime = (s: SceneItem) =>
+      s.storyTime ?? defaultStoryTime(s.chapterNumber, s.sequenceIndex);
+
+    const orderedScenes = Object.values(scenes).sort((a, b) =>
+      orderMode === 'reading'
+        ? a.chapterNumber - b.chapterNumber || a.sequenceIndex - b.sequenceIndex
+        : getSceneTime(a) - getSceneTime(b) || a.sequenceIndex - b.sequenceIndex
     );
 
-    const byChapter = new Map<
-      number,
-      { scenes: SceneItem[]; events: WorldEventBeat[] }
-    >();
+    const timelineItems: Array<{
+      sortTime: number;
+      chapterNumber: number;
+      groupKey: string;
+      heading: string;
+      row: TimelineRow;
+    }> = [];
 
-    orderedScenes.forEach((scene) => {
-      const ch = scene.chapterNumber;
-      const entry = byChapter.get(ch) || { scenes: [], events: [] };
-      entry.scenes.push(scene);
-      byChapter.set(ch, entry);
-    });
-
-    [...worldEvents]
-      .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0))
-      .forEach((ev) => {
-        const entry = byChapter.get(ev.chapterNumber) || {
-          scenes: [],
-          events: [],
-        };
-        entry.events.push(ev);
-        byChapter.set(ev.chapterNumber, entry);
-      });
-
-    const sortedChapters = Array.from(byChapter.keys()).sort((a, b) => a - b);
     let total = 0;
     let matching = 0;
 
-    const builtGroups: ChapterGroup[] = sortedChapters
-      .map((ch) => {
-        const entry = byChapter.get(ch)!;
-        const heading =
-          ch === 0
-            ? 'Front Matter'
-            : ch > totalChapters
-              ? 'Back Matter'
-              : `Chapter ${ch}`;
+    orderedScenes.forEach((scene, scIdx) => {
+      total += 1;
+      const matches = sceneMatchesFilters(scene);
+      if (matches) matching += 1;
+      if (!matches && timelineFilters.hideNonMatching) return;
 
-        const rows: TimelineRow[] = [];
+      const ch = scene.chapterNumber;
+      const modeTag =
+        scene.timeMode === 'flashback'
+          ? ' (Flashback)'
+          : scene.timeMode === 'flashforward'
+            ? ' (Flash-forward)'
+            : scene.timeMode === 'dream'
+              ? ' (Dream)'
+              : '';
+      const baseHeading =
+        ch === 0
+          ? 'Front Matter'
+          : ch > totalChapters
+            ? 'Back Matter'
+            : `Chapter ${ch}`;
+      const pov = entities[scene.povCharacterId]?.name.split(' ')[0];
+      const hasConflict = conflicts.some(
+        (c) =>
+          c.sceneId === scene.id &&
+          c.status === 'contradiction' &&
+          !c.isMaybe
+      );
 
-        entry.scenes.forEach((scene) => {
-          total += 1;
-          const matches = sceneMatchesFilters(scene);
-          if (matches) matching += 1;
-          if (!matches && timelineFilters.hideNonMatching) return;
+      timelineItems.push({
+        sortTime:
+          orderMode === 'reading'
+            ? ch * 10000 + scIdx * 100
+            : getSceneTime(scene),
+        chapterNumber: ch,
+        groupKey: `${ch}-${scene.timeMode || 'present'}`,
+        heading: `${baseHeading}${modeTag}`,
+        row: {
+          id: scene.id,
+          kind: 'scene',
+          chapterNumber: ch,
+          label: `${scene.title} — ${scene.beatSummary}`,
+          meta: pov || scene.dateline,
+          sceneId: scene.id,
+          paragraphIndex: 1,
+          hasConflict,
+          matches,
+        },
+      });
+    });
 
-          const pov = entities[scene.povCharacterId]?.name.split(' ')[0];
-          const hasConflict = conflicts.some(
-            (c) => c.sceneId === scene.id && c.status === 'contradiction'
-          );
-          rows.push({
-            id: scene.id,
-            kind: 'scene',
+    if (dbEventsAll !== null) {
+      dbEventsAll.forEach((ev, idx) => {
+        total += 1;
+        const matches = dbMatchedEventIds
+          ? dbMatchedEventIds.has(ev.id)
+          : true;
+        if (matches) matching += 1;
+        if (!matches && timelineFilters.hideNonMatching) return;
+
+        const ch = ev.chapterNumber;
+        const linkedScene = ev.sceneId ? scenes[ev.sceneId] : undefined;
+        const scIdx = linkedScene
+          ? orderedScenes.findIndex((s) => s.id === linkedScene.id)
+          : -1;
+        const sortTime =
+          orderMode === 'reading'
+            ? ch * 10000 + (scIdx >= 0 ? scIdx * 100 + 1 : 5000) + idx * 0.01
+            : ev.storyTime + 0.01;
+
+        timelineItems.push({
+          sortTime,
+          chapterNumber: ch,
+          groupKey: `${ch}-${ev.timeMode || 'present'}`,
+          heading:
+            ch === 0
+              ? 'Front Matter'
+              : ch > totalChapters
+                ? 'Back Matter'
+                : `Chapter ${ch}`,
+          row: {
+            id: ev.id,
+            kind: 'event',
             chapterNumber: ch,
-            label: `${scene.title} — ${scene.beatSummary}`,
-            meta: pov || scene.dateline,
-            sceneId: scene.id,
-            hasConflict,
+            label: `${ev.title}${ev.summary ? ` — ${ev.summary}` : ''}`,
+            meta: ev.origin === 'user' ? `${ev.track} · manual` : ev.track,
+            sceneId: ev.sceneId ?? undefined,
+            paragraphIndex: ev.paragraphIndex,
+            hasConflict: ev.hasConflict,
             matches,
-          });
+            origin: ev.origin,
+            rawTitle: ev.title,
+            rawSummary: ev.summary,
+          },
         });
+      });
+    } else {
+      const orderedEvents = [...worldEvents].sort(
+        (a, b) =>
+          defaultStoryTime(a.chapterNumber, a.orderIndex ?? 0) -
+          defaultStoryTime(b.chapterNumber, b.orderIndex ?? 0)
+      );
 
-        entry.events.forEach((ev) => {
-          total += 1;
-          const matches = eventMatchesFilters(ev);
-          if (matches) matching += 1;
-          if (!matches && timelineFilters.hideNonMatching) return;
+      orderedEvents.forEach((ev, idx) => {
+        total += 1;
+        const matches = eventMatchesFilters(ev);
+        if (matches) matching += 1;
+        if (!matches && timelineFilters.hideNonMatching) return;
 
-          rows.push({
+        const ch = ev.chapterNumber;
+        const linkedScene = ev.sceneId ? scenes[ev.sceneId] : undefined;
+        const sortTime =
+          orderMode === 'reading'
+            ? ch * 10000 + 5000 + idx * 0.01
+            : linkedScene
+              ? getSceneTime(linkedScene) + 0.01
+              : defaultStoryTime(ch, 500 + idx);
+
+        timelineItems.push({
+          sortTime,
+          chapterNumber: ch,
+          groupKey: `${ch}-present`,
+          heading:
+            ch === 0
+              ? 'Front Matter'
+              : ch > totalChapters
+                ? 'Back Matter'
+                : `Chapter ${ch}`,
+          row: {
             id: ev.id,
             kind: 'event',
             chapterNumber: ch,
             label: `${ev.title} — ${ev.summary}`,
             meta: ev.track,
-            sceneId: ev.sceneId || entry.scenes[0]?.id,
+            sceneId: ev.sceneId,
+            paragraphIndex: 1,
             matches,
-          });
+            rawTitle: ev.title,
+            rawSummary: ev.summary,
+          },
         });
+      });
+    }
 
-        return { chapterNumber: ch, heading, rows };
-      })
-      .filter((g) => g.rows.length > 0);
+    timelineItems.sort((a, b) => a.sortTime - b.sortTime);
+
+    const builtGroups: ChapterGroup[] = [];
+    for (const item of timelineItems) {
+      const last = builtGroups[builtGroups.length - 1];
+      if (last && last.heading === item.heading) {
+        last.rows.push(item.row);
+      } else {
+        builtGroups.push({
+          chapterNumber: item.chapterNumber,
+          heading: item.heading,
+          rows: [item.row],
+        });
+      }
+    }
 
     return { groups: builtGroups, totalCount: total, matchingCount: matching };
   }, [
     scenes,
     entities,
     worldEvents,
+    dbEventsAll,
+    dbMatchedEventIds,
     conflicts,
     totalChapters,
     timelineFilters,
+    orderMode,
   ]);
 
   const toggleCharacterChip = (id: string) => {
@@ -236,15 +380,25 @@ export const TimelineView: React.FC = () => {
     setTimelineFilters({ characterIds: next });
   };
 
-  const handleAddEventSubmit = (e: React.FormEvent) => {
+  const handleAddEventSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!evTitle.trim()) return;
-    addTimelineEvent({
-      chapterNumber: evChapter,
-      title: evTitle.trim(),
-      summary: evSummary.trim(),
-      sceneId: evSceneId || undefined,
-    });
+    if (editingEventId) {
+      await updateTimelineEvent(editingEventId, {
+        chapterNumber: evChapter,
+        title: evTitle.trim(),
+        summary: evSummary.trim(),
+        sceneId: evSceneId || null,
+      });
+    } else {
+      await addTimelineEvent({
+        chapterNumber: evChapter,
+        title: evTitle.trim(),
+        summary: evSummary.trim(),
+        sceneId: evSceneId || undefined,
+      });
+    }
+    setEditingEventId(null);
     setEvTitle('');
     setEvSummary('');
     setAddEventOpen(false);
@@ -308,22 +462,50 @@ export const TimelineView: React.FC = () => {
             </div>
           </div>
 
-          {/* Add Event */}
-          <button
-            type="button"
-            onClick={() => {
-              setEvChapter(1);
-              setEvTitle('');
-              setEvSummary('');
-              setEvSceneId('');
-              setAddEventOpen(true);
-              setTimeout(() => titleInputRef.current?.focus(), 20);
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-control border border-border bg-bg text-xs font-medium text-text hover:bg-surface transition-colors duration-ui shrink-0"
-          >
-            <Plus className="w-4 h-4" strokeWidth={1.5} />
-            <span>Add event</span>
-          </button>
+          {/* Add Event + Story/Reading Order Toggle */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center p-0.5 rounded-surface bg-surface text-xs">
+              <button
+                type="button"
+                onClick={() => setTimelineFilters({ orderMode: 'story' })}
+                className={`px-2.5 py-1 rounded-control font-medium transition-colors duration-ui ${
+                  orderMode === 'story'
+                    ? 'bg-bg text-text shadow-sm'
+                    : 'text-text-muted hover:text-text'
+                }`}
+              >
+                Story order
+              </button>
+              <button
+                type="button"
+                onClick={() => setTimelineFilters({ orderMode: 'reading' })}
+                className={`px-2.5 py-1 rounded-control font-medium transition-colors duration-ui ${
+                  orderMode === 'reading'
+                    ? 'bg-bg text-text shadow-sm'
+                    : 'text-text-muted hover:text-text'
+                }`}
+              >
+                Reading order
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditingEventId(null);
+                setEvChapter(1);
+                setEvTitle('');
+                setEvSummary('');
+                setEvSceneId('');
+                setAddEventOpen(true);
+                setTimeout(() => titleInputRef.current?.focus(), 20);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-control border border-border bg-bg text-xs font-medium text-text hover:bg-surface transition-colors duration-ui shrink-0"
+            >
+              <Plus className="w-4 h-4" strokeWidth={1.5} />
+              <span>Add event</span>
+            </button>
+          </div>
         </div>
 
         {/* Secondary Filter Controls */}
@@ -514,8 +696,12 @@ export const TimelineView: React.FC = () => {
                         disabled={!row.sceneId}
                         onClick={() => {
                           if (!row.sceneId) return;
-                          selectScene(row.sceneId);
-                          setActiveTab('write');
+                          if (row.paragraphIndex && row.paragraphIndex > 0) {
+                            jumpToCitation(row.sceneId, row.paragraphIndex);
+                          } else {
+                            selectScene(row.sceneId);
+                            setActiveTab('write');
+                          }
                         }}
                         className="flex-1 py-2 px-2 flex items-center justify-between gap-4 text-left rounded-control hover:bg-surface transition-colors duration-ui disabled:opacity-60 disabled:cursor-default min-w-0"
                       >
@@ -534,6 +720,26 @@ export const TimelineView: React.FC = () => {
                           {row.meta}
                         </span>
                       </button>
+                      {row.kind === 'event' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingEventId(row.id);
+                            setEvChapter(row.chapterNumber);
+                            setEvTitle(row.rawTitle || row.label);
+                            setEvSummary(row.rawSummary || '');
+                            setEvSceneId(row.sceneId || '');
+                            setAddEventOpen(true);
+                            setTimeout(() => titleInputRef.current?.focus(), 20);
+                          }}
+                          title="Edit event"
+                          aria-label={`Edit ${row.rawTitle || row.label}`}
+                          className="p-1 opacity-0 group-hover:opacity-70 hover:!opacity-100 text-text-muted hover:text-text rounded-control shrink-0"
+                        >
+                          <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -543,24 +749,32 @@ export const TimelineView: React.FC = () => {
         </div>
       </div>
 
-      {/* Add Event Dialog */}
+      {/* Add / Edit Event Dialog */}
       {addEventOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-text/25 p-4"
-          onClick={() => setAddEventOpen(false)}
+          onClick={() => {
+            setAddEventOpen(false);
+            setEditingEventId(null);
+          }}
         >
           <form
             role="dialog"
-            aria-label="Add timeline event"
+            aria-label={editingEventId ? 'Edit timeline event' : 'Add timeline event'}
             onSubmit={handleAddEventSubmit}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md rounded-surface border border-border bg-bg shadow-float p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-text">Add timeline event</h2>
+              <h2 className="text-base font-semibold text-text">
+                {editingEventId ? 'Edit timeline event' : 'Add timeline event'}
+              </h2>
               <button
                 type="button"
-                onClick={() => setAddEventOpen(false)}
+                onClick={() => {
+                  setAddEventOpen(false);
+                  setEditingEventId(null);
+                }}
                 aria-label="Close"
                 className="p-1 rounded-control text-text-muted hover:text-text hover:bg-surface"
               >
@@ -638,7 +852,7 @@ export const TimelineView: React.FC = () => {
                 type="submit"
                 className="px-4 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90"
               >
-                Add event
+                {editingEventId ? 'Save changes' : 'Add event'}
               </button>
             </div>
           </form>

@@ -1,13 +1,29 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AnalyzeParagraphPayload,
+  AttributeRegistryConfig,
   BookRecord,
+  CanonConflict,
   CreateBookInput,
   ElectronAPI,
   ExportFormat,
   GlobalSettings,
+  JobQueueSnapshot,
   LoreQueryScope,
+  ModelRole,
+  OllamaPullProgress,
+  ProjectDeltaPayload,
+  ProviderConfigInput,
+  RoleAssignment,
   SceneItem,
+  SceneTimeMode,
+  SceneTimeSuggestion,
+  StoryTimeAnchor,
+  SuggestedEntity,
+  SyncParagraphsPayload,
+  TimelineFilterState,
+  TimelineOrderMode,
+  UpsertFactInput,
 } from '../src/types/studio';
 
 const electronAPI: ElectronAPI = {
@@ -36,16 +52,161 @@ const electronAPI: ElectronAPI = {
     load: () => ipcRenderer.invoke('project:load'),
     saveScene: (scene: SceneItem) => ipcRenderer.invoke('project:saveScene', scene),
   },
+  models: {
+    getSettings: () => ipcRenderer.invoke('models:getSettings'),
+    saveProvider: (input: ProviderConfigInput) =>
+      ipcRenderer.invoke('models:saveProvider', input),
+    deleteProvider: (providerId: string) =>
+      ipcRenderer.invoke('models:deleteProvider', providerId),
+    setLocalOnly: (localOnly: boolean) =>
+      ipcRenderer.invoke('models:setLocalOnly', localOnly),
+    assignRole: (role: ModelRole, assignment: RoleAssignment) =>
+      ipcRenderer.invoke('models:assignRole', role, assignment),
+    listModels: (providerId: string) =>
+      ipcRenderer.invoke('models:listModels', providerId),
+    testConnection: (providerId: string) =>
+      ipcRenderer.invoke('models:testConnection', providerId),
+    checkActiveHealth: () => ipcRenderer.invoke('models:checkActiveHealth'),
+    pullOllamaModel: (providerId: string, model: string) =>
+      ipcRenderer.invoke('models:pullOllamaModel', providerId, model),
+    onPullProgress: (cb: (progress: OllamaPullProgress) => void) => {
+      const listener = (_event: unknown, progress: OllamaPullProgress) => cb(progress);
+      ipcRenderer.on('models:pullProgress', listener);
+      return () => {
+        ipcRenderer.removeListener('models:pullProgress', listener);
+      };
+    },
+  },
+  jobs: {
+    syncParagraphs: (payload: SyncParagraphsPayload) =>
+      ipcRenderer.invoke('jobs:syncParagraphs', payload),
+    rescanChapter: (bookId: string, chapterNumber: number) =>
+      ipcRenderer.invoke('jobs:rescanChapter', bookId, chapterNumber),
+    rescanBook: (bookId: string) => ipcRenderer.invoke('jobs:rescanBook', bookId),
+    getStatus: (bookId: string) => ipcRenderer.invoke('jobs:getStatus', bookId),
+    onStatusChanged: (cb: (snapshot: JobQueueSnapshot) => void) => {
+      const listener = (_event: unknown, snapshot: JobQueueSnapshot) => cb(snapshot);
+      ipcRenderer.on('jobs:statusChanged', listener);
+      return () => {
+        ipcRenderer.removeListener('jobs:statusChanged', listener);
+      };
+    },
+  },
+  storyTime: {
+    placeScene: (
+      bookId: string,
+      sceneId: string,
+      mode: SceneTimeMode,
+      anchor?: StoryTimeAnchor
+    ) => ipcRenderer.invoke('storyTime:placeScene', bookId, sceneId, mode, anchor),
+    getStoryTimeOrder: (bookId: string) =>
+      ipcRenderer.invoke('storyTime:getOrder', bookId),
+    getStateAt: (bookId: string, entityId: string, storyTime: number) =>
+      ipcRenderer.invoke('storyTime:getStateAt', bookId, entityId, storyTime),
+    onTimeSuggestion: (cb: (suggestion: SceneTimeSuggestion) => void) => {
+      const listener = (_event: unknown, suggestion: SceneTimeSuggestion) =>
+        cb(suggestion);
+      ipcRenderer.on('storyTime:suggestion', listener);
+      return () => {
+        ipcRenderer.removeListener('storyTime:suggestion', listener);
+      };
+    },
+  },
+  entities: {
+    getSuggested: (bookId: string) =>
+      ipcRenderer.invoke('entities:getSuggested', bookId),
+    confirmSuggested: (bookId: string, entityId: string) =>
+      ipcRenderer.invoke('entities:confirmSuggested', bookId, entityId),
+    mergeSuggested: (bookId: string, suggestedId: string, targetEntityId: string) =>
+      ipcRenderer.invoke('entities:mergeSuggested', bookId, suggestedId, targetEntityId),
+    ignoreSuggested: (bookId: string, entityId: string) =>
+      ipcRenderer.invoke('entities:ignoreSuggested', bookId, entityId),
+    onSuggestedChanged: (
+      cb: (payload: { bookId: string; suggested: SuggestedEntity[] }) => void
+    ) => {
+      const listener = (
+        _event: unknown,
+        payload: { bookId: string; suggested: SuggestedEntity[] }
+      ) => cb(payload);
+      ipcRenderer.on('entities:suggestedChanged', listener);
+      return () => {
+        ipcRenderer.removeListener('entities:suggestedChanged', listener);
+      };
+    },
+  },
+  facts: {
+    getRegistry: () => ipcRenderer.invoke('facts:getRegistry'),
+    saveRegistry: (config: AttributeRegistryConfig) =>
+      ipcRenderer.invoke('facts:saveRegistry', config),
+    resetRegistry: () => ipcRenderer.invoke('facts:resetRegistry'),
+    getStateAt: (bookId: string, entityId: string, storyTime: number) =>
+      ipcRenderer.invoke('facts:getStateAt', bookId, entityId, storyTime),
+    getEntityDossier: (bookId: string, entityId: string, upToStoryTime: number) =>
+      ipcRenderer.invoke('facts:getEntityDossier', bookId, entityId, upToStoryTime),
+    upsertFact: (bookId: string, input: UpsertFactInput) =>
+      ipcRenderer.invoke('facts:upsertFact', bookId, input),
+  },
   canon: {
+    getIssues: (bookId: string) => ipcRenderer.invoke('canon:getIssues', bookId),
     updateState: (payload) => ipcRenderer.invoke('canon:updateState', payload),
     resolveConflict: (payload) => ipcRenderer.invoke('canon:resolveConflict', payload),
+    onIssuesChanged: (
+      cb: (payload: { bookId: string; issues: CanonConflict[] }) => void
+    ) => {
+      const listener = (
+        _event: unknown,
+        payload: { bookId: string; issues: CanonConflict[] }
+      ) => cb(payload);
+      ipcRenderer.on('issues:changed', listener);
+      return () => {
+        ipcRenderer.removeListener('issues:changed', listener);
+      };
+    },
+  },
+  timeline: {
+    queryEvents: (bookId: string, filter: Partial<TimelineFilterState>) =>
+      ipcRenderer.invoke('timeline:queryEvents', bookId, filter),
+    addManualEvent: (bookId: string, input) =>
+      ipcRenderer.invoke('timeline:addManualEvent', bookId, input),
+    updateEvent: (bookId: string, eventId: string, patch) =>
+      ipcRenderer.invoke('timeline:updateEvent', bookId, eventId, patch),
+    reorderEvents: (
+      bookId: string,
+      draggedId: string,
+      targetId: string,
+      orderMode?: TimelineOrderMode
+    ) =>
+      ipcRenderer.invoke(
+        'timeline:reorderEvents',
+        bookId,
+        draggedId,
+        targetId,
+        orderMode
+      ),
+  },
+  graph: {
+    getDerived: (bookId: string, upToStoryTime: number) =>
+      ipcRenderer.invoke('graph:getDerived', bookId, upToStoryTime),
+  },
+  delta: {
+    onProjectDelta: (cb: (delta: ProjectDeltaPayload) => void) => {
+      const listener = (_event: unknown, delta: ProjectDeltaPayload) => cb(delta);
+      ipcRenderer.on('project:delta', listener);
+      return () => {
+        ipcRenderer.removeListener('project:delta', listener);
+      };
+    },
   },
   ai: {
     analyzeParagraph: (payload: AnalyzeParagraphPayload) =>
       ipcRenderer.invoke('ai:analyzeParagraph', payload),
     askLore: (query: string, scope: LoreQueryScope) =>
-      ipcRenderer.invoke('ai:askLore', query, scope),
+      ipcMainFallback(query, scope),
   },
 };
+
+function ipcMainFallback(query: string, scope: LoreQueryScope) {
+  return ipcRenderer.invoke('ai:askLore', query, scope);
+}
 
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);

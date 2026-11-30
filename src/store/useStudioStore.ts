@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { SAMPLE_PROJECT } from '@/data/sampleManuscript';
 import { bookStorageBridge } from '@/services/bookStorageBridge';
 import { loreBridge } from '@/services/loreBridge';
+import { storyTimeBridge } from '@/services/storyTimeBridge';
+import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import type {
   AppScreen,
   BinderNode,
@@ -17,8 +19,11 @@ import type {
   ExportFormat,
   GlobalSettings,
   LoreQAEntry,
+  ProjectDeltaPayload,
   RelationshipEdge,
   SceneItem,
+  SceneTimeMode,
+  StoryTimeAnchor,
   ThemeMode,
   TimelineFilterState,
   TypographySettings,
@@ -44,6 +49,7 @@ const DEFAULT_TIMELINE_FILTERS: TimelineFilterState = {
   locationId: '',
   povOnly: false,
   hideNonMatching: true,
+  orderMode: 'story',
 };
 
 interface UndoBookDeleteState {
@@ -107,6 +113,7 @@ interface StudioState {
   worldEvents: WorldEventBeat[];
   loreHistory: LoreQAEntry[];
   timelineFilters: TimelineFilterState;
+  projectDeltaNonce: number;
 
   // Active Selections & Navigation Targets
   activeSceneId: string;
@@ -167,21 +174,42 @@ interface StudioState {
     summary: string;
     track?: string;
     sceneId?: string;
-  }) => void;
-  reorderTimelineEvents: (draggedId: string, targetId: string) => void;
+    locationId?: string | null;
+    participantIds?: string[];
+  }) => Promise<void>;
+  updateTimelineEvent: (
+    eventId: string,
+    patch: {
+      chapterNumber?: number;
+      title?: string;
+      summary?: string;
+      track?: string;
+      sceneId?: string | null;
+    }
+  ) => Promise<void>;
+  reorderTimelineEvents: (draggedId: string, targetId: string) => Promise<void>;
+  applyProjectDelta: (delta: ProjectDeltaPayload) => void;
 
   // Scene & Editor Actions
   selectScene: (sceneId: string) => void;
+  placeSceneTime: (
+    sceneId: string,
+    mode: SceneTimeMode,
+    anchor?: StoryTimeAnchor
+  ) => Promise<void>;
   jumpToCitation: (sceneId: string, paragraphIndex: number) => void;
   updateSceneContent: (sceneId: string, html: string) => void;
   fixSpellingIssue: (sceneId: string, issueId: string) => void;
   reorderScenesInBinder: (draggedSceneId: string, targetSceneId: string) => void;
   reorderScenesTimeline: (draggedSceneId: string, targetSceneId: string) => void;
 
-  // Canon & Conflict Actions (Untouched logic)
+  // Canon & Conflict Actions
+  setConflicts: (bookId: string, issues: CanonConflict[]) => void;
   resolveConflictUpdateCanon: (conflictId: string) => Promise<void>;
   resolveConflictFixText: (conflictId: string) => Promise<void>;
   resolveConflictDisguise: (conflictId: string) => Promise<void>;
+  resolveConflictIgnore: (conflictId: string) => Promise<void>;
+  resolveConflictDismissMaybe: (conflictId: string) => Promise<void>;
 
   // Dossier & Lore AI Actions
   openEntityDossier: (entityId: string, subTab?: 'profile' | 'ask-ai') => void;
@@ -458,6 +486,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     worldEvents: SAMPLE_PROJECT.worldEvents,
     loreHistory: SAMPLE_PROJECT.loreHistory,
     timelineFilters: DEFAULT_TIMELINE_FILTERS,
+    projectDeltaNonce: 0,
 
     activeSceneId: 'scene-12',
     selectedBinderNodeId: null,
@@ -1197,47 +1226,218 @@ export const useStudioStore = create<StudioState>((set, get) => {
       scheduleAutosave();
     },
 
-    addTimelineEvent: (input) => {
+    addTimelineEvent: async (input) => {
+      const bookId = get().currentBookId;
+      if (bookId && window.electronAPI?.timeline?.addManualEvent) {
+        const created = await timelineGraphBridge.addManualEvent(bookId, {
+          chapterNumber: Math.max(0, input.chapterNumber),
+          title: input.title.trim() || 'Untitled event',
+          summary: input.summary.trim() || 'Timeline event.',
+          track: input.track?.trim() || 'Manual event',
+          sceneId: input.sceneId,
+          locationId: input.locationId,
+          participantIds: input.participantIds,
+        });
+        if (created) {
+          set((s) => ({
+            worldEvents: [
+              ...s.worldEvents,
+              {
+                id: created.id,
+                chapterNumber: created.chapterNumber,
+                title: created.title,
+                summary: created.summary,
+                track: created.track,
+                color: created.color,
+                sceneId: created.sceneId ?? undefined,
+                orderIndex: created.orderIndex,
+              },
+            ],
+            projectDeltaNonce: s.projectDeltaNonce + 1,
+          }));
+          return;
+        }
+      }
+
       const nextEvent: WorldEventBeat = {
         id: `we-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         chapterNumber: Math.max(0, input.chapterNumber),
         title: input.title.trim() || 'Untitled event',
         summary: input.summary.trim() || 'Timeline event.',
-        track: input.track?.trim() || 'Story event',
+        track: input.track?.trim() || 'Manual event',
         color: '#2F5D62',
         sceneId: input.sceneId,
         orderIndex: get().worldEvents.length,
       };
       set((s) => ({
         worldEvents: [...s.worldEvents, nextEvent],
+        projectDeltaNonce: s.projectDeltaNonce + 1,
       }));
       scheduleAutosave();
     },
 
-    reorderTimelineEvents: (draggedId, targetId) => {
+    updateTimelineEvent: async (eventId, patch) => {
+      const bookId = get().currentBookId;
+      if (bookId && window.electronAPI?.timeline?.updateEvent) {
+        const updated = await timelineGraphBridge.updateEvent(
+          bookId,
+          eventId,
+          patch
+        );
+        if (updated) {
+          set((s) => ({
+            worldEvents: s.worldEvents.map((e) =>
+              e.id === eventId
+                ? {
+                    ...e,
+                    chapterNumber: updated.chapterNumber,
+                    title: updated.title,
+                    summary: updated.summary,
+                    track: updated.track,
+                    sceneId: updated.sceneId ?? undefined,
+                    orderIndex: updated.orderIndex,
+                  }
+                : e
+            ),
+            projectDeltaNonce: s.projectDeltaNonce + 1,
+          }));
+          return;
+        }
+      }
+
+      set((s) => ({
+        worldEvents: s.worldEvents.map((e) =>
+          e.id === eventId
+            ? {
+                ...e,
+                ...(patch.chapterNumber !== undefined
+                  ? { chapterNumber: patch.chapterNumber }
+                  : {}),
+                ...(patch.title !== undefined ? { title: patch.title } : {}),
+                ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+                ...(patch.track !== undefined ? { track: patch.track } : {}),
+                ...(patch.sceneId !== undefined
+                  ? { sceneId: patch.sceneId ?? undefined }
+                  : {}),
+              }
+            : e
+        ),
+        projectDeltaNonce: s.projectDeltaNonce + 1,
+      }));
+      scheduleAutosave();
+    },
+
+    reorderTimelineEvents: async (draggedId, targetId) => {
       if (draggedId === targetId) return;
-      // Check if both are scenes
       const scenesMap = get().scenes;
       if (scenesMap[draggedId] && scenesMap[targetId]) {
         get().reorderScenesTimeline(draggedId, targetId);
         return;
       }
 
-      // Check if world events
+      const bookId = get().currentBookId;
+      const orderMode = get().timelineFilters.orderMode || 'story';
+      if (bookId && window.electronAPI?.timeline?.reorderEvents) {
+        const reordered = await timelineGraphBridge.reorderEvents(
+          bookId,
+          draggedId,
+          targetId,
+          orderMode
+        );
+        if (reordered) {
+          set((s) => ({
+            worldEvents: reordered.map((ev) => ({
+              id: ev.id,
+              chapterNumber: ev.chapterNumber,
+              title: ev.title,
+              summary: ev.summary,
+              track: ev.track,
+              color: ev.color,
+              sceneId: ev.sceneId ?? undefined,
+              orderIndex: ev.orderIndex,
+            })),
+            projectDeltaNonce: s.projectDeltaNonce + 1,
+          }));
+          return;
+        }
+      }
+
       const events = [...get().worldEvents];
       const fromIdx = events.findIndex((e) => e.id === draggedId);
       const toIdx = events.findIndex((e) => e.id === targetId);
       if (fromIdx === -1 || toIdx === -1) return;
 
       const [moved] = events.splice(fromIdx, 1);
-      // Match target chapter if moved across chapters manually
       moved.chapterNumber = events[toIdx]?.chapterNumber ?? moved.chapterNumber;
       events.splice(toIdx, 0, moved);
       events.forEach((ev, idx) => {
         ev.orderIndex = idx;
       });
-      set({ worldEvents: events });
+      set((s) => ({
+        worldEvents: events,
+        projectDeltaNonce: s.projectDeltaNonce + 1,
+      }));
       scheduleAutosave();
+    },
+
+    applyProjectDelta: (delta) => {
+      const state = get();
+      if (!delta || state.currentBookId !== delta.bookId) return;
+
+      let nextEntities = state.entities;
+      if (delta.entities && Object.keys(delta.entities).length > 0) {
+        nextEntities = { ...state.entities, ...delta.entities };
+      }
+
+      let nextEvents = state.worldEvents;
+      const removedEventSet = new Set(delta.removedIds?.events || []);
+      if (removedEventSet.size > 0 || (delta.events && delta.events.length > 0)) {
+        const byId = new Map<string, WorldEventBeat>();
+        for (const ev of state.worldEvents) {
+          if (!removedEventSet.has(ev.id)) byId.set(ev.id, ev);
+        }
+        for (const ev of delta.events || []) {
+          byId.set(ev.id, ev);
+        }
+        nextEvents = Array.from(byId.values());
+      }
+
+      let nextRels = state.relationships;
+      const removedRelSet = new Set(delta.removedIds?.relationships || []);
+      if (
+        removedRelSet.size > 0 ||
+        (delta.relationships && delta.relationships.length > 0)
+      ) {
+        const byId = new Map<string, RelationshipEdge>();
+        for (const r of state.relationships) {
+          if (!removedRelSet.has(r.id)) byId.set(r.id, r);
+        }
+        for (const r of delta.relationships || []) {
+          byId.set(r.id, r);
+        }
+        nextRels = Array.from(byId.values());
+      }
+
+      let nextConflicts = state.conflicts;
+      const removedIssueSet = new Set(delta.removedIds?.issues || []);
+      if (removedIssueSet.size > 0 || (delta.issues && delta.issues.length > 0)) {
+        const byId = new Map<string, CanonConflict>();
+        for (const c of state.conflicts) {
+          if (!removedIssueSet.has(c.id)) byId.set(c.id, c);
+        }
+        for (const c of delta.issues || []) {
+          byId.set(c.id, c);
+        }
+        nextConflicts = Array.from(byId.values());
+      }
+
+      set({
+        entities: nextEntities,
+        worldEvents: nextEvents,
+        relationships: nextRels,
+        conflicts: nextConflicts,
+        projectDeltaNonce: state.projectDeltaNonce + 1,
+      });
     },
 
     selectScene: (sceneId) => {
@@ -1248,6 +1448,34 @@ export const useStudioStore = create<StudioState>((set, get) => {
         selectedBinderNodeId: `b-${sceneId}`,
         scrubChapter: scene.chapterNumber > 0 ? Math.min(get().totalChapters, scene.chapterNumber) : get().scrubChapter,
       });
+    },
+
+    placeSceneTime: async (sceneId, mode, anchor) => {
+      const state = get();
+      if (!state.scenes[sceneId]) return;
+
+      const bookId = state.currentBookId || 'local';
+      const ordered = await storyTimeBridge.placeScene(
+        bookId,
+        sceneId,
+        mode,
+        anchor,
+        state.scenes
+      );
+
+      const nextScenes = { ...state.scenes };
+      for (const item of ordered) {
+        if (nextScenes[item.sceneId]) {
+          nextScenes[item.sceneId] = {
+            ...nextScenes[item.sceneId],
+            storyTime: item.storyTime,
+            timeMode: item.timeMode,
+          };
+        }
+      }
+
+      set({ scenes: nextScenes });
+      scheduleAutosave();
     },
 
     jumpToCitation: (sceneId, paragraphIndex) => {
@@ -1340,38 +1568,53 @@ export const useStudioStore = create<StudioState>((set, get) => {
       scheduleAutosave();
     },
 
+    setConflicts: (bookId, issues) => {
+      if (get().currentBookId !== bookId) return;
+      set({ conflicts: issues });
+    },
+
     resolveConflictUpdateCanon: async (conflictId) => {
       const state = get();
       const conflict = state.conflicts.find((c) => c.id === conflictId);
       if (!conflict) return;
 
       const entity = state.entities[conflict.entityId];
-      if (!entity) return;
+      if (entity) {
+        const updatedChanges = entity.traitChanges.map((tc) =>
+          tc.sceneId === conflict.sceneId && tc.attribute === conflict.attribute
+            ? {
+                ...tc,
+                newValue: conflict.proposedValue,
+                verified: true,
+                reason: `Author confirmed canon shift from Ch. ${conflict.chapterNumber}.`,
+              }
+            : tc
+        );
 
-      const updatedChanges = entity.traitChanges.map((tc) =>
-        tc.sceneId === conflict.sceneId && tc.attribute === conflict.attribute
-          ? {
-              ...tc,
-              newValue: conflict.proposedValue,
-              verified: true,
-              reason: `Author confirmed canon shift from Ch. ${conflict.chapterNumber}.`,
-            }
-          : tc
-      );
+        const hasExisting = updatedChanges.some(
+          (tc) => tc.sceneId === conflict.sceneId && tc.attribute === conflict.attribute
+        );
+        if (!hasExisting) {
+          updatedChanges.push({
+            chapterNumber: conflict.chapterNumber,
+            attribute: conflict.attribute,
+            previousValue: conflict.establishedValue,
+            newValue: conflict.proposedValue,
+            sceneId: conflict.sceneId,
+            paragraphIndex: conflict.paragraphIndex,
+            reason: `Author confirmed canon shift from Ch. ${conflict.chapterNumber}.`,
+            verified: true,
+          });
+        }
 
-      const hasExisting = updatedChanges.some(
-        (tc) => tc.sceneId === conflict.sceneId && tc.attribute === conflict.attribute
-      );
-      if (!hasExisting) {
-        updatedChanges.push({
-          chapterNumber: conflict.chapterNumber,
-          attribute: conflict.attribute,
-          previousValue: conflict.establishedValue,
-          newValue: conflict.proposedValue,
-          sceneId: conflict.sceneId,
-          paragraphIndex: conflict.paragraphIndex,
-          reason: `Author confirmed canon shift from Ch. ${conflict.chapterNumber}.`,
-          verified: true,
+        set({
+          entities: {
+            ...state.entities,
+            [entity.id]: {
+              ...entity,
+              traitChanges: updatedChanges,
+            },
+          },
         });
       }
 
@@ -1385,16 +1628,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
               }
             : c
         ),
-        entities: {
-          ...state.entities,
-          [entity.id]: {
-            ...entity,
-            traitChanges: updatedChanges,
-          },
-        },
       });
 
       await loreBridge.updateCanonState({
+        bookId: state.currentBookId || undefined,
         entityId: conflict.entityId,
         attribute: conflict.attribute,
         newValue: conflict.proposedValue,
@@ -1402,7 +1639,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         sceneId: conflict.sceneId,
         paragraphIndex: conflict.paragraphIndex,
       });
-      await loreBridge.resolveConflict({ conflictId, resolution: 'update-canon' });
+      const res = await loreBridge.resolveConflict({
+        bookId: state.currentBookId || undefined,
+        conflictId,
+        resolution: 'update-canon',
+      });
+      if (res.issues) {
+        set({ conflicts: res.issues });
+      }
       scheduleAutosave();
     },
 
@@ -1412,6 +1656,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!conflict) return;
 
       set({
+        conflicts: state.conflicts.map((c) =>
+          c.id === conflictId ? { ...c, status: 'resolved' } : c
+        ),
         highlightConflictWord: {
           sceneId: conflict.sceneId,
           word: conflict.conflictingText,
@@ -1424,7 +1671,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         },
       });
 
-      await loreBridge.resolveConflict({ conflictId, resolution: 'fix-text' });
+      const res = await loreBridge.resolveConflict({
+        bookId: state.currentBookId || undefined,
+        conflictId,
+        resolution: 'fix-text',
+      });
+      if (res.issues) {
+        set({ conflicts: res.issues });
+      }
       scheduleAutosave();
     },
 
@@ -1445,7 +1699,55 @@ export const useStudioStore = create<StudioState>((set, get) => {
         ),
       });
 
-      await loreBridge.resolveConflict({ conflictId, resolution: 'disguise' });
+      const res = await loreBridge.resolveConflict({
+        bookId: state.currentBookId || undefined,
+        conflictId,
+        resolution: 'disguise',
+      });
+      if (res.issues) {
+        set({ conflicts: res.issues });
+      }
+      scheduleAutosave();
+    },
+
+    resolveConflictIgnore: async (conflictId) => {
+      const state = get();
+      const conflict = state.conflicts.find((c) => c.id === conflictId);
+      if (!conflict) return;
+
+      set({
+        conflicts: state.conflicts.map((c) =>
+          c.id === conflictId ? { ...c, status: 'disguise' } : c
+        ),
+      });
+
+      const res = await loreBridge.resolveConflict({
+        bookId: state.currentBookId || undefined,
+        conflictId,
+        resolution: 'ignore',
+      });
+      if (res.issues) {
+        set({ conflicts: res.issues });
+      }
+      scheduleAutosave();
+    },
+
+    resolveConflictDismissMaybe: async (conflictId) => {
+      const state = get();
+      set({
+        conflicts: state.conflicts.map((c) =>
+          c.id === conflictId ? { ...c, status: 'resolved' } : c
+        ),
+      });
+
+      const res = await loreBridge.resolveConflict({
+        bookId: state.currentBookId || undefined,
+        conflictId,
+        resolution: 'dismiss-maybe',
+      });
+      if (res.issues) {
+        set({ conflicts: res.issues });
+      }
       scheduleAutosave();
     },
 

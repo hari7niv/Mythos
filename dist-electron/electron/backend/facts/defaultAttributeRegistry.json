@@ -1,0 +1,209 @@
+{
+    "version": 1,
+    "attributes": [
+        {
+            "key": "eye_color",
+            "label": "Eye color",
+            "kind": "trait",
+            "cardinality": "single",
+            "aliases": ["eye color", "eyes", "iris"],
+            "synonyms": {
+                "emerald": "green",
+                "jade": "green",
+                "viridian": "green",
+                "olive": "green",
+                "azure": "blue",
+                "sapphire": "blue",
+                "cobalt": "blue",
+                "cerulean": "blue",
+                "crimson": "red",
+                "scarlet": "red",
+                "ruby": "red",
+                "amber": "amber",
+                "gold": "amber",
+                "golden": "amber",
+                "violet": "purple",
+                "amethyst": "purple",
+                "grey": "gray",
+                "ash": "gray",
+                "slate": "gray",
+                "chestnut": "brown",
+                "umber": "brown"
+            },
+            "terminalValues": []
+        },
+        {
+            "key": "hair_color",
+            "label": "Hair color",
+            "kind": "trait",
+            "cardinality": "single",
+            "aliases": ["hair color", "hair"],
+            "synonyms": {
+                "raven": "black",
+                "ebony": "black",
+                "obsidian": "black",
+                "jet": "black",
+                "coal": "black",
+                "flaxen": "blonde",
+                "golden": "blonde",
+                "blond": "blonde",
+                "auburn": "red",
+                "ginger": "red",
+                "copper": "red",
+                "crimson": "red",
+                "chestnut": "brown",
+                "brunette": "brown",
+                "mahogany": "brown",
+                "ash": "gray",
+                "silver": "silver",
+                "grey": "gray",
+                "snowy": "white",
+                "alabaster": "white"
+            },
+            "terminalValues": []
+        },
+        {
+            "key": "height",
+            "label": "Height",
+            "kind": "trait",
+            "cardinality": "single",
+            "aliases": ["stature"],
+            "synonyms": {
+                "diminutive": "short",
+                "petite": "short",
+                "small": "short",
+                "towering": "tall",
+                "statuesque": "tall",
+                "lanky": "tall",
+                "average": "medium",
+                "middling": "medium"
+            },
+            "terminalValues": []
+        },
+        {
+            "key": "build",
+            "label": "Build",
+            "kind": "trait",
+            "cardinality": "single",
+            "aliases": ["physique", "frame"],
+            "synonyms": {
+                "slender": "thin",
+                "gaunt": "thin",
+                "lean": "slim",
+                "wiry": "slim",
+                "muscular": "athletic",
+                "brawny": "athletic",
+                "burly": "heavy",
+                "stout": "heavy",
+                "stocky": "heavy"
+            },
+            "terminalValues": []
+        },
+        {
+            "key": "scar/mark",
+            "label": "Scar / Mark",
+            "kind": "trait",
+            "cardinality": "multi",
+            "aliases": ["scar", "mark", "scars", "marks", "scar_mark", "birthmark", "tattoo"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "birthplace",
+            "label": "Birthplace",
+            "kind": "trait",
+            "cardinality": "single",
+            "aliases": ["origin", "homeland"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "status",
+            "label": "Status",
+            "kind": "state",
+            "cardinality": "single",
+            "aliases": ["vitality", "state", "life_status"],
+            "synonyms": {
+                "deceased": "dead",
+                "slain": "dead",
+                "killed": "dead",
+                "perished": "dead",
+                "fallen": "dead",
+                "living": "alive",
+                "breathing": "alive",
+                "vanished": "missing",
+                "lost": "missing"
+            },
+            "terminalValues": ["dead"]
+        },
+        {
+            "key": "location",
+            "label": "Location",
+            "kind": "state",
+            "cardinality": "single",
+            "aliases": ["place", "whereabouts", "current_location"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "holding/inventory",
+            "label": "Holding / Inventory",
+            "kind": "state",
+            "cardinality": "multi",
+            "aliases": ["holding", "inventory", "carrying", "possession", "possessions", "item", "items"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "injury",
+            "label": "Injury",
+            "kind": "state",
+            "cardinality": "multi",
+            "aliases": ["injuries", "wound", "wounds"],
+            "synonyms": {
+                "laceration": "cut",
+                "gash": "cut",
+                "wounded": "injured",
+                "bruised": "bruise",
+                "fractured": "broken"
+            },
+            "terminalValues": []
+        },
+        {
+            "key": "age",
+            "label": "Age",
+            "kind": "mutable",
+            "cardinality": "single",
+            "aliases": ["years_old"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "occupation",
+            "label": "Occupation",
+            "kind": "mutable",
+            "cardinality": "single",
+            "aliases": ["job", "profession", "vocation", "role"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "allegiance",
+            "label": "Allegiance",
+            "kind": "mutable",
+            "cardinality": "single",
+            "aliases": ["loyalty", "faction", "affiliation"],
+            "synonyms": {},
+            "terminalValues": []
+        },
+        {
+            "key": "title",
+            "label": "Title",
+            "kind": "mutable",
+            "cardinality": "single",
+            "aliases": ["rank", "honorific"],
+            "synonyms": {},
+            "terminalValues": []
+        }
+    ]
+}

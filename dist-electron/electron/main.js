@@ -6,15 +6,49 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const electron_1 = require("electron");
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
-const storage_1 = require("./storage");
+const client_1 = require("./backend/client");
+const secrets_1 = require("./backend/secrets");
 const isDev = !electron_1.app.isPackaged;
 let mainWindow = null;
-let storage = null;
-function getStorage() {
-    if (!storage) {
-        storage = new storage_1.JsonFileBookStorage(electron_1.app.getPath('userData'));
+let backendClient = null;
+let secretsStore = null;
+function getSecretsStore() {
+    if (!secretsStore) {
+        const cipher = {
+            isAvailable: () => electron_1.safeStorage.isEncryptionAvailable(),
+            encrypt: (plainText) => electron_1.safeStorage.encryptString(plainText).toString('base64'),
+            decrypt: (cipherText) => electron_1.safeStorage.decryptString(Buffer.from(cipherText, 'base64')),
+        };
+        secretsStore = new secrets_1.SecretsStore(electron_1.app.getPath('userData'), cipher);
     }
-    return storage;
+    return secretsStore;
+}
+function getBackend() {
+    if (!backendClient) {
+        const client = new client_1.BackendClient(electron_1.app.getPath('userData'));
+        const secrets = getSecretsStore().getAllDecrypted();
+        client.setSecrets(secrets).catch(() => { });
+        client.onPullProgress((progress) => {
+            mainWindow?.webContents.send('models:pullProgress', progress);
+        });
+        client.onJobStatusChanged((snapshot) => {
+            mainWindow?.webContents.send('jobs:statusChanged', snapshot);
+        });
+        client.onSceneTimeSuggestion((suggestion) => {
+            mainWindow?.webContents.send('storyTime:suggestion', suggestion);
+        });
+        client.onSuggestedEntitiesChanged((payload) => {
+            mainWindow?.webContents.send('entities:suggestedChanged', payload);
+        });
+        client.onIssuesChanged((payload) => {
+            mainWindow?.webContents.send('issues:changed', payload);
+        });
+        client.onProjectDelta((delta) => {
+            mainWindow?.webContents.send('project:delta', delta);
+        });
+        backendClient = client;
+    }
+    return backendClient;
 }
 function createWindow() {
     const isMac = process.platform === 'darwin';
@@ -46,7 +80,8 @@ function createWindow() {
     });
 }
 function registerIpcHandlers() {
-    const bookStorage = getStorage();
+    const backend = getBackend();
+    const secrets = getSecretsStore();
     electron_1.ipcMain.handle('window:minimize', () => {
         mainWindow?.minimize();
     });
@@ -69,18 +104,18 @@ function registerIpcHandlers() {
     electron_1.ipcMain.handle('window:getPlatform', () => {
         return process.platform;
     });
-    // Local-first Book Library & Settings Storage IPC
-    electron_1.ipcMain.handle('library:listBooks', () => bookStorage.listBooks());
-    electron_1.ipcMain.handle('library:createBook', (_event, input) => bookStorage.createBook(input));
-    electron_1.ipcMain.handle('library:loadBook', (_event, bookId) => bookStorage.loadBook(bookId));
-    electron_1.ipcMain.handle('library:saveBook', (_event, book) => bookStorage.saveBook(book));
-    electron_1.ipcMain.handle('library:deleteBook', (_event, bookId) => bookStorage.deleteBook(bookId));
-    electron_1.ipcMain.handle('library:duplicateBook', (_event, bookId) => bookStorage.duplicateBook(bookId));
-    electron_1.ipcMain.handle('library:seedSampleBook', () => bookStorage.seedSampleBook());
-    electron_1.ipcMain.handle('library:getSettings', () => bookStorage.getSettings());
-    electron_1.ipcMain.handle('library:saveSettings', (_event, settings) => bookStorage.saveSettings(settings));
+    // SQLite Worker-Backed Book Library & Settings IPC
+    electron_1.ipcMain.handle('library:listBooks', () => backend.listBooks());
+    electron_1.ipcMain.handle('library:createBook', (_event, input) => backend.createBook(input));
+    electron_1.ipcMain.handle('library:loadBook', (_event, bookId) => backend.openBook(bookId));
+    electron_1.ipcMain.handle('library:saveBook', (_event, book) => backend.saveBook(book));
+    electron_1.ipcMain.handle('library:deleteBook', (_event, bookId) => backend.deleteBook(bookId));
+    electron_1.ipcMain.handle('library:duplicateBook', (_event, bookId) => backend.duplicateBook(bookId));
+    electron_1.ipcMain.handle('library:seedSampleBook', () => backend.seedSampleBook());
+    electron_1.ipcMain.handle('library:getSettings', () => backend.getSettings());
+    electron_1.ipcMain.handle('library:saveSettings', (_event, settings) => backend.saveSettings(settings));
     electron_1.ipcMain.handle('library:exportBook', async (_event, bookId, format) => {
-        const result = await bookStorage.exportBook(bookId, format);
+        const result = await backend.exportBook(bookId, format);
         if (!result.ok || !mainWindow)
             return result;
         const ext = format === 'markdown' ? 'md' : 'json';
@@ -102,26 +137,65 @@ function registerIpcHandlers() {
             filePath: saveDialogResult.filePath,
         };
     });
-    // Local project & continuity IPC endpoints (kept intact)
-    electron_1.ipcMain.handle('project:saveScene', async (_event, scene) => {
-        return {
-            ok: true,
-            sceneId: scene?.id,
-            savedAt: new Date().toISOString(),
-        };
+    // Wired existing project:load & project:saveScene IPC to SQLite worker repository
+    electron_1.ipcMain.handle('project:load', () => backend.loadProject());
+    electron_1.ipcMain.handle('project:saveScene', (_event, scene) => backend.saveScene(scene));
+    // Model Providers & Roles IPC (keys encrypted via safeStorage, never sent to renderer)
+    electron_1.ipcMain.handle('models:getSettings', () => backend.modelsGetSettings());
+    electron_1.ipcMain.handle('models:saveProvider', async (_event, input) => {
+        const providerId = input.id?.trim() ||
+            `prov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        if (input.clearApiKey) {
+            secrets.deleteSecret(providerId);
+        }
+        else if (input.apiKey && input.apiKey.trim().length > 0) {
+            secrets.setSecret(providerId, input.apiKey.trim());
+        }
+        await backend.setSecrets(secrets.getAllDecrypted());
+        return backend.modelsSaveProvider({
+            id: providerId,
+            name: input.name,
+            type: input.type,
+            baseUrl: input.baseUrl,
+            enabled: input.enabled,
+        });
     });
-    electron_1.ipcMain.handle('canon:updateState', async (_event, payload) => {
-        return {
-            ok: true,
-            updated: payload,
-        };
+    electron_1.ipcMain.handle('models:deleteProvider', async (_event, providerId) => {
+        secrets.deleteSecret(providerId);
+        await backend.setSecrets(secrets.getAllDecrypted());
+        return backend.modelsDeleteProvider(providerId);
     });
-    electron_1.ipcMain.handle('canon:resolveConflict', async (_event, payload) => {
-        return {
-            ok: true,
-            resolved: payload,
-        };
-    });
+    electron_1.ipcMain.handle('models:setLocalOnly', (_event, localOnly) => backend.modelsSetLocalOnly(localOnly));
+    electron_1.ipcMain.handle('models:assignRole', (_event, role, assignment) => backend.modelsAssignRole(role, assignment));
+    electron_1.ipcMain.handle('models:listModels', (_event, providerId) => backend.modelsListModels(providerId));
+    electron_1.ipcMain.handle('models:testConnection', (_event, providerId) => backend.modelsTestConnection(providerId));
+    electron_1.ipcMain.handle('models:checkActiveHealth', () => backend.modelsCheckActiveHealth());
+    electron_1.ipcMain.handle('models:pullOllamaModel', (_event, providerId, model) => backend.modelsPullOllamaModel(providerId, model));
+    electron_1.ipcMain.handle('jobs:syncParagraphs', (_event, payload) => backend.jobsSyncParagraphs(payload));
+    electron_1.ipcMain.handle('jobs:rescanChapter', (_event, bookId, chapterNumber) => backend.jobsRescanChapter(bookId, chapterNumber));
+    electron_1.ipcMain.handle('jobs:rescanBook', (_event, bookId) => backend.jobsRescanBook(bookId));
+    electron_1.ipcMain.handle('jobs:getStatus', (_event, bookId) => backend.jobsGetStatus(bookId));
+    electron_1.ipcMain.handle('storyTime:placeScene', (_event, bookId, sceneId, mode, anchor) => backend.storyTimePlaceScene(bookId, sceneId, mode, anchor));
+    electron_1.ipcMain.handle('storyTime:getOrder', (_event, bookId) => backend.storyTimeGetOrder(bookId));
+    electron_1.ipcMain.handle('storyTime:getStateAt', (_event, bookId, entityId, storyTime) => backend.storyTimeGetStateAt(bookId, entityId, storyTime));
+    electron_1.ipcMain.handle('entities:getSuggested', (_event, bookId) => backend.entitiesGetSuggested(bookId));
+    electron_1.ipcMain.handle('entities:confirmSuggested', (_event, bookId, entityId) => backend.entitiesConfirmSuggested(bookId, entityId));
+    electron_1.ipcMain.handle('entities:mergeSuggested', (_event, bookId, suggestedId, targetEntityId) => backend.entitiesMergeSuggested(bookId, suggestedId, targetEntityId));
+    electron_1.ipcMain.handle('entities:ignoreSuggested', (_event, bookId, entityId) => backend.entitiesIgnoreSuggested(bookId, entityId));
+    electron_1.ipcMain.handle('facts:getRegistry', () => backend.factsGetRegistry());
+    electron_1.ipcMain.handle('facts:saveRegistry', (_event, config) => backend.factsSaveRegistry(config));
+    electron_1.ipcMain.handle('facts:resetRegistry', () => backend.factsResetRegistry());
+    electron_1.ipcMain.handle('facts:getStateAt', (_event, bookId, entityId, storyTime) => backend.factsGetStateAt(bookId, entityId, storyTime));
+    electron_1.ipcMain.handle('facts:getEntityDossier', (_event, bookId, entityId, upToStoryTime) => backend.factsGetEntityDossier(bookId, entityId, upToStoryTime));
+    electron_1.ipcMain.handle('facts:upsertFact', (_event, bookId, input) => backend.factsUpsertFact(bookId, input));
+    electron_1.ipcMain.handle('canon:getIssues', (_event, bookId) => backend.canonGetIssues(bookId));
+    electron_1.ipcMain.handle('canon:updateState', (_event, payload) => backend.canonUpdateState(payload));
+    electron_1.ipcMain.handle('canon:resolveConflict', (_event, payload) => backend.canonResolveConflict(payload));
+    electron_1.ipcMain.handle('timeline:queryEvents', (_event, bookId, filter) => backend.timelineQueryEvents(bookId, filter));
+    electron_1.ipcMain.handle('timeline:addManualEvent', (_event, bookId, input) => backend.timelineAddManualEvent(bookId, input));
+    electron_1.ipcMain.handle('timeline:updateEvent', (_event, bookId, eventId, patch) => backend.timelineUpdateEvent(bookId, eventId, patch));
+    electron_1.ipcMain.handle('timeline:reorderEvents', (_event, bookId, draggedId, targetId, orderMode) => backend.timelineReorderEvents(bookId, draggedId, targetId, orderMode));
+    electron_1.ipcMain.handle('graph:getDerived', (_event, bookId, upToStoryTime) => backend.graphGetDerived(bookId, upToStoryTime));
     electron_1.ipcMain.handle('ai:analyzeParagraph', async (_event, payload) => {
         return {
             sceneId: payload?.sceneId,
@@ -141,6 +215,12 @@ electron_1.app.whenReady().then(() => {
             createWindow();
         }
     });
+});
+electron_1.app.on('will-quit', async () => {
+    if (backendClient) {
+        await backendClient.dispose();
+        backendClient = null;
+    }
 });
 electron_1.app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
