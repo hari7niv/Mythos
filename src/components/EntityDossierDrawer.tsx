@@ -1,23 +1,16 @@
-import React, { useState } from 'react';
-import {
-  ArrowUpRight,
-  CheckCircle2,
-  Clock,
-  Lock,
-  Package,
-  Search,
-  User,
-  X,
-} from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { ArrowUpRight, Search, X } from 'lucide-react';
 import { useStudioStore } from '@/store/useStudioStore';
 
 export const EntityDossierDrawer: React.FC = () => {
   const {
     selectedDossierEntityId,
     closeEntityDossier,
+    openEntityDossier,
     dossierSubTab,
     setDossierSubTab,
     entities,
+    relationships,
     scrubChapter,
     jumpToCitation,
     selectScene,
@@ -29,8 +22,33 @@ export const EntityDossierDrawer: React.FC = () => {
   const [charQuery, setCharQuery] = useState('');
   const [isAsking, setIsAsking] = useState(false);
 
-  if (!selectedDossierEntityId) return null;
-  const entity = entities[selectedDossierEntityId];
+  const entity = selectedDossierEntityId
+    ? entities[selectedDossierEntityId]
+    : undefined;
+
+  const entityRelationships = useMemo(() => {
+    if (!entity) return [];
+    return relationships
+      .filter(
+        (r) =>
+          r.activeFromChapter <= scrubChapter &&
+          (r.source === entity.id || r.target === entity.id)
+      )
+      .map((r) => {
+        const otherId = r.source === entity.id ? r.target : r.source;
+        const other = entities[otherId];
+        const isBroken =
+          r.brokenAtChapter !== undefined && scrubChapter >= r.brokenAtChapter;
+        return {
+          id: r.id,
+          otherId,
+          otherName: other?.name || otherId,
+          label: isBroken ? `${r.label} (broken)` : r.label,
+          isBroken,
+        };
+      });
+  }, [entity, relationships, entities, scrubChapter]);
+
   if (!entity) return null;
 
   const getLatestAtChapter = <T,>(record: Record<number, T>, fallback: T): T => {
@@ -52,15 +70,29 @@ export const EntityDossierDrawer: React.FC = () => {
 
   const secretsUnknown = getLatestAtChapter(entity.secretsUnknownByChapter, []);
 
-  // Compute active attributes at scrubbed chapter + diffs
-  const activeAttributes = { ...entity.baseAttributes };
-  const changesUpToScrub = entity.traitChanges.filter(
-    (tc) => tc.chapterNumber <= scrubChapter
-  );
-  changesUpToScrub.forEach((tc) => {
-    if (tc.verified || tc.chapterNumber === scrubChapter) {
-      activeAttributes[tc.attribute] = tc.newValue;
+  // Build key traits with the chapter where each was established or updated
+  const traitEntries = Object.entries(entity.baseAttributes).map(([attr, baseVal]) => {
+    const relevantChanges = entity.traitChanges
+      .filter((tc) => tc.attribute === attr && tc.chapterNumber <= scrubChapter)
+      .sort((a, b) => b.chapterNumber - a.chapterNumber);
+    const latest = relevantChanges[0];
+    if (latest) {
+      return {
+        attribute: attr,
+        value: latest.verified || latest.chapterNumber === scrubChapter ? latest.newValue : baseVal,
+        establishedChapter: latest.chapterNumber,
+        previousValue: latest.previousValue !== '—' ? latest.previousValue : undefined,
+        unverified: !latest.verified,
+      };
     }
+    const firstChapter = entity.appearances[0]?.chapterNumber ?? 1;
+    return {
+      attribute: attr,
+      value: baseVal,
+      establishedChapter: firstChapter,
+      previousValue: undefined,
+      unverified: false,
+    };
   });
 
   const appearancesUpToScrub = entity.appearances.filter(
@@ -71,11 +103,12 @@ export const EntityDossierDrawer: React.FC = () => {
     (e) => e.characterScopeId === entity.id
   );
 
+  const firstName = entity.name.split(' ')[0];
   const quickCharQueries = [
     'Summarize arc so far',
     'List promises & debts',
     'Check trait consistency',
-    `What does ${entity.name.split(' ')[0]} NOT know yet?`,
+    `What does ${firstName} not know yet?`,
   ];
 
   const handleAskChar = async (qText: string) => {
@@ -86,302 +119,240 @@ export const EntityDossierDrawer: React.FC = () => {
   };
 
   return (
-    <aside
-      className="fixed top-[40px] right-0 bottom-0 w-[420px] max-w-full border-l shadow-xl z-40 flex flex-col"
-      style={{
-        backgroundColor: 'var(--bg-sidebar)',
-        borderColor: 'var(--border-subtle)',
-      }}
-    >
-      {/* Dossier Header */}
-      <div
-        className="px-4 py-3 border-b flex items-start justify-between gap-3"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
+    <aside className="fixed top-11 right-0 bottom-0 w-[420px] max-w-full border-l border-border bg-bg shadow-float z-40 flex flex-col transition-transform duration-ui">
+      {/* Header */}
+      <div className="px-5 py-4 border-b border-border flex items-start justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div
-            className="w-10 h-10 rounded-full flex items-center justify-center text-white text-[13px] font-semibold shrink-0"
-            style={{ backgroundColor: entity.color }}
-          >
+          <div className="w-10 h-10 rounded-full bg-surface border border-border flex items-center justify-center text-sm font-semibold text-text shrink-0">
             {entity.initials}
           </div>
           <div className="min-w-0">
-            <h2 className="text-[15px] font-semibold truncate" style={{ color: 'var(--ink-primary)' }}>
+            <h2 className="text-base font-semibold text-text truncate">
               {entity.name}
             </h2>
-            <div className="text-[11.5px] truncate" style={{ color: 'var(--ink-muted)' }}>
-              {entity.role}
-            </div>
-            <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10.5px] font-mono" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}>
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  currentStatus === 'deceased'
-                    ? 'bg-canon-crimson'
-                    : currentStatus === 'missing'
-                      ? 'bg-canon-amber'
-                      : 'bg-canon-sage'
-                }`}
-              />
-              <span className="capitalize">{currentStatus}</span>
-              <span>·</span>
-              <span>{currentLocation}</span>
-            </div>
+            <p className="text-xs text-text-muted truncate">{entity.role}</p>
+            <p className="text-xs text-text-muted mt-0.5 capitalize">
+              {currentStatus} · {currentLocation}
+            </p>
           </div>
         </div>
 
         <button
+          type="button"
           onClick={closeEntityDossier}
-          className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/5"
-          style={{ color: 'var(--ink-muted)' }}
-          aria-label="Close Dossier"
+          className="p-1.5 rounded-control text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+          aria-label="Close character sheet"
         >
-          <X className="w-4 h-4" />
+          <X className="w-4 h-4" strokeWidth={1.5} />
         </button>
       </div>
 
       {/* Sub-Tabs */}
-      <div
-        className="px-4 pt-2 border-b flex items-center gap-4 text-[12px]"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
+      <div className="px-5 pt-2 border-b border-border flex items-center gap-5 text-sm">
         <button
+          type="button"
           onClick={() => setDossierSubTab('profile')}
-          className={`pb-2 font-medium border-b-2 transition-colors ${
+          className={`pb-2.5 font-medium border-b-2 transition-colors duration-ui ${
             dossierSubTab === 'profile'
-              ? 'border-neutral-800 dark:border-neutral-200'
-              : 'border-transparent opacity-60 hover:opacity-100'
+              ? 'border-accent text-text'
+              : 'border-transparent text-text-muted hover:text-text'
           }`}
         >
-          Living Profile (Ch. {scrubChapter})
+          Profile
         </button>
         <button
+          type="button"
           onClick={() => setDossierSubTab('ask-ai')}
-          className={`pb-2 font-medium border-b-2 transition-colors ${
+          className={`pb-2.5 font-medium border-b-2 transition-colors duration-ui ${
             dossierSubTab === 'ask-ai'
-              ? 'border-neutral-800 dark:border-neutral-200'
-              : 'border-transparent opacity-60 hover:opacity-100'
+              ? 'border-accent text-text'
+              : 'border-transparent text-text-muted hover:text-text'
           }`}
         >
-          Ask AI About {entity.name.split(' ')[0]}
+          Ask about {firstName}
         </button>
       </div>
 
-      {/* Sub-Tab 1: Living Profile */}
+      {/* Tab 1: Character Wiki Profile */}
       {dossierSubTab === 'profile' && (
-        <div className="flex-1 overflow-y-auto p-4 space-y-5">
-          {/* Temporal Attributes Table */}
-          <section>
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--ink-muted)' }}>
-              <User className="w-3.5 h-3.5" />
-              <span>Temporal Attributes (at Ch. {scrubChapter})</span>
-            </div>
-            <div
-              className="rounded border divide-y text-[12px]"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              {Object.entries(activeAttributes).map(([attr, val]) => {
-                const diff = changesUpToScrub.find((c) => c.attribute === attr && c.previousValue !== '—');
-                return (
-                  <div key={attr} className="px-3 py-2 flex items-start justify-between gap-3">
-                    <span style={{ color: 'var(--ink-muted)' }}>{attr}</span>
-                    <div className="text-right">
-                      <span className="font-medium">{val}</span>
-                      {diff && (
-                        <div
-                          className={`text-[10.5px] font-mono ${
-                            diff.verified ? 'text-canon-sage' : 'text-canon-crimson'
-                          }`}
-                        >
-                          updated from {diff.previousValue} in Ch. {diff.chapterNumber}
-                          {!diff.verified ? ' (Unverified)' : ''}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Active Goal & Inventory */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          {/* Key Traits */}
           <section className="space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
-              <Package className="w-3.5 h-3.5" />
-              <span>Goal & Inventory</span>
-            </div>
-            <div
-              className="rounded border p-3 text-[12px] space-y-2"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              <div>
-                <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>Active Goal: </span>
-                <span>{currentGoal}</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {currentInventory.length > 0 ? (
-                  currentInventory.map((item) => (
-                    <span
-                      key={item}
-                      className="px-2 py-0.5 rounded border text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--bg-sidebar)',
-                        borderColor: 'var(--border-subtle)',
-                      }}
-                    >
-                      {item}
-                    </span>
-                  ))
-                ) : (
-                  <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                    No held items recorded.
-                  </span>
-                )}
-              </div>
-            </div>
-          </section>
-
-          {/* Secrets Known vs Unknown */}
-          <section className="space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
-              <Lock className="w-3.5 h-3.5" />
-              <span>Epistemic State (Secrets & Knowledge)</span>
-            </div>
-            <div
-              className="rounded border p-3 text-[11.5px] space-y-2.5"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              <div>
-                <div className="font-semibold text-canon-sage mb-1 flex items-center gap-1">
-                  <CheckCircle2 className="w-3 h-3" /> Knows at Ch. {scrubChapter}
-                </div>
-                <ul className="list-disc pl-4 space-y-0.5" style={{ color: 'var(--ink-primary)' }}>
-                  {secretsKnown.length > 0 ? (
-                    Array.from(new Set(secretsKnown)).map((s) => <li key={s}>{s}</li>)
-                  ) : (
-                    <li style={{ color: 'var(--ink-muted)' }}>No secrets logged yet.</li>
-                  )}
-                </ul>
-              </div>
-              <div className="pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-                <div className="font-semibold text-canon-amber mb-1">
-                  Does NOT Know Yet
-                </div>
-                <ul className="list-disc pl-4 space-y-0.5" style={{ color: 'var(--ink-muted)' }}>
-                  {secretsUnknown.length > 0 ? (
-                    secretsUnknown.map((s) => <li key={s}>{s}</li>)
-                  ) : (
-                    <li>No blind spots logged.</li>
-                  )}
-                </ul>
-              </div>
-            </div>
-          </section>
-
-          {/* Chronological Appearance Log */}
-          <section>
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--ink-muted)' }}>
-              <Clock className="w-3.5 h-3.5" />
-              <span>Chronological Appearance Log</span>
-            </div>
-            <div className="space-y-1.5">
-              {appearancesUpToScrub.map((app) => (
-                <button
-                  key={app.sceneId}
-                  onClick={() => {
-                    selectScene(app.sceneId);
-                    setActiveTab('write');
-                    closeEntityDossier();
-                  }}
-                  className="w-full text-left p-2.5 rounded border hover:border-neutral-400 transition-colors"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
+            <h3 className="text-sm font-semibold text-text">Key traits</h3>
+            <div className="divide-y divide-border">
+              {traitEntries.map((trait) => (
+                <div
+                  key={trait.attribute}
+                  className="py-2 flex items-baseline justify-between gap-4 text-sm"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-mono mb-0.5">
-                    <span>
-                      Ch. {app.chapterNumber} · {app.sceneTitle}
+                  <span className="text-text-muted">{trait.attribute}</span>
+                  <div className="text-right">
+                    <span className="font-medium text-text">{trait.value}</span>
+                    <span className="ml-2 text-xs text-text-muted tabular-nums">
+                      Ch. {trait.establishedChapter}
+                      {trait.unverified ? ' (unverified)' : ''}
                     </span>
-                    <ArrowUpRight className="w-3 h-3" style={{ color: 'var(--ink-muted)' }} />
                   </div>
-                  <div className="text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
-                    {app.actionSummary}
-                  </div>
-                </button>
+                </div>
               ))}
             </div>
+          </section>
+
+          {/* Relationships */}
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-text">Relationships</h3>
+            {entityRelationships.length === 0 ? (
+              <p className="text-xs text-text-muted">
+                No relationships recorded up to Chapter {scrubChapter}.
+              </p>
+            ) : (
+              <div className="divide-y divide-border">
+                {entityRelationships.map((rel) => (
+                  <button
+                    key={rel.id}
+                    type="button"
+                    onClick={() => openEntityDossier(rel.otherId)}
+                    className="w-full py-2 flex items-center justify-between gap-3 text-left text-sm hover:bg-surface/60 rounded-control px-1 transition-colors duration-ui"
+                  >
+                    <span className="text-text font-medium">{rel.otherName}</span>
+                    <span
+                      className={`text-xs ${
+                        rel.isBroken ? 'text-danger' : 'text-text-muted'
+                      }`}
+                    >
+                      {rel.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Goal, Inventory & Secrets */}
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-text">
+              Status at Chapter {scrubChapter}
+            </h3>
+            <div className="space-y-2 text-sm">
+              <div>
+                <span className="text-text-muted">Current goal: </span>
+                <span className="text-text">{currentGoal}</span>
+              </div>
+              <div>
+                <span className="text-text-muted">Carrying: </span>
+                <span className="text-text">
+                  {currentInventory.length > 0
+                    ? currentInventory.join(', ')
+                    : 'Nothing noted'}
+                </span>
+              </div>
+              {secretsKnown.length > 0 && (
+                <div>
+                  <span className="text-text-muted">Knows: </span>
+                  <span className="text-text">
+                    {Array.from(new Set(secretsKnown)).join('; ')}
+                  </span>
+                </div>
+              )}
+              {secretsUnknown.length > 0 && (
+                <div>
+                  <span className="text-text-muted">Does not know yet: </span>
+                  <span className="text-text">{secretsUnknown.join('; ')}</span>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Appearances List */}
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-text">Appearances</h3>
+            {appearancesUpToScrub.length === 0 ? (
+              <p className="text-xs text-text-muted">
+                No appearances up to Chapter {scrubChapter}.
+              </p>
+            ) : (
+              <div className="divide-y divide-border">
+                {appearancesUpToScrub.map((app) => (
+                  <button
+                    key={app.sceneId}
+                    type="button"
+                    onClick={() => {
+                      selectScene(app.sceneId);
+                      setActiveTab('write');
+                      closeEntityDossier();
+                    }}
+                    className="w-full text-left py-2.5 px-1 hover:bg-surface/60 rounded-control transition-colors duration-ui"
+                  >
+                    <div className="flex items-center justify-between text-sm font-medium text-text tabular-nums">
+                      <span>
+                        Chapter {app.chapterNumber}: {app.sceneTitle}
+                      </span>
+                      <ArrowUpRight className="w-4 h-4 text-text-muted" strokeWidth={1.5} />
+                    </div>
+                    <p className="text-xs text-text-muted mt-0.5">
+                      {app.actionSummary}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
         </div>
       )}
 
-      {/* Sub-Tab 2: Ask AI About [Character Name] */}
+      {/* Tab 2: Ask about [Name] */}
       {dossierSubTab === 'ask-ai' && (
         <div className="flex-1 flex flex-col overflow-hidden">
-          <div
-            className="px-4 py-2.5 border-b flex flex-wrap gap-1.5"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
+          <div className="px-5 py-3 border-b border-border flex flex-wrap gap-2">
             {quickCharQueries.map((q) => (
               <button
                 key={q}
+                type="button"
                 onClick={() => handleAskChar(q)}
-                className="text-left text-[11px] px-2 py-1 rounded border hover:bg-black/5 dark:hover:bg-white/5"
-                style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                }}
+                disabled={isAsking}
+                className="text-left text-xs px-2.5 py-1.5 rounded-control bg-surface text-text hover:bg-border/60 transition-colors duration-ui disabled:opacity-50"
               >
                 {q}
               </button>
             ))}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            {isAsking && (
+              <p className="text-xs text-text-muted">
+                Checking {firstName}’s history…
+              </p>
+            )}
+
             {charLoreEntries.length === 0 ? (
-              <div className="text-[12px] py-8 text-center" style={{ color: 'var(--ink-muted)' }}>
-                Select a forensic query above or ask a question strictly scoped to {entity.name}’s
-                canon history (Ch. 1–{scrubChapter}).
-              </div>
+              <p className="text-sm text-text-muted py-8 text-center">
+                Ask a question about {entity.name} across Chapters 1–{scrubChapter}.
+              </p>
             ) : (
               charLoreEntries.map((entry) => (
                 <div
                   key={entry.id}
-                  className="rounded border p-3 space-y-2"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
+                  className="space-y-2 pb-4 border-b border-border last:border-b-0"
                 >
-                  <div className="text-[12px] font-semibold">{entry.query}</div>
-                  <div className="text-[10px] font-mono" style={{ color: 'var(--ink-muted)' }}>
-                    {entry.scopeLabel}
-                  </div>
-                  <p className="text-[12px] leading-relaxed">{entry.answer}</p>
+                  <div className="text-sm font-medium text-text">{entry.query}</div>
+                  <p className="text-sm text-text-muted leading-relaxed">
+                    {entry.answer}
+                  </p>
                   {entry.citations.map((cit, idx) => (
                     <button
                       key={idx}
+                      type="button"
                       onClick={() => {
                         jumpToCitation(cit.sceneId, cit.paragraphIndex);
                         closeEntityDossier();
                       }}
-                      className="w-full text-left flex items-center gap-2 p-1.5 rounded border text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--bg-sidebar)',
-                        borderColor: 'var(--border-subtle)',
-                      }}
+                      className="w-full text-left flex items-center gap-2 p-2 rounded-control bg-surface hover:bg-border/60 text-xs transition-colors duration-ui"
                     >
-                      <span className="font-mono font-semibold">[{cit.label}]</span>
-                      <span className="italic truncate" style={{ color: 'var(--ink-muted)' }}>
-                        {cit.excerpt}
+                      <span className="font-medium text-accent shrink-0 tabular-nums">
+                        {cit.label}
+                      </span>
+                      <span className="text-text-muted truncate">
+                        “{cit.excerpt}”
                       </span>
                     </button>
                   ))}
@@ -397,23 +368,16 @@ export const EntityDossierDrawer: React.FC = () => {
               setCharQuery('');
               handleAskChar(q);
             }}
-            className="p-3 border-t"
-            style={{ borderColor: 'var(--border-subtle)' }}
+            className="p-3 border-t border-border"
           >
-            <div
-              className="flex items-center gap-2 px-2.5 py-1.5 rounded border"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              <Search className="w-3.5 h-3.5" style={{ color: 'var(--ink-muted)' }} />
+            <div className="flex items-center gap-2 px-3 py-2 rounded-control border border-border bg-surface">
+              <Search className="w-4 h-4 text-text-muted shrink-0" strokeWidth={1.5} />
               <input
                 type="text"
                 value={charQuery}
                 onChange={(e) => setCharQuery(e.target.value)}
-                placeholder={`Ask forensic question about ${entity.name}…`}
-                className="w-full bg-transparent text-[12px] outline-none"
+                placeholder={`Ask about ${firstName}…`}
+                className="w-full bg-transparent text-sm text-text placeholder:text-text-muted outline-none"
               />
             </div>
           </form>

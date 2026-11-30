@@ -1,36 +1,180 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Extension } from '@tiptap/core';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Underline from '@tiptap/extension-underline';
 import Placeholder from '@tiptap/extension-placeholder';
 import {
-  AlertTriangle,
   Bold,
-  BookOpen,
-  Check,
-  EyeOff,
-  FileText,
   Heading1,
   Heading2,
   Heading3,
   Italic,
   Minus,
   Quote,
-  SpellCheck,
   Strikethrough,
+  Type,
   Underline as UnderlineIcon,
 } from 'lucide-react';
+import { TypographyPopover } from '@/components/TypographyPopover';
 import { useStudioStore } from '@/store/useStudioStore';
-import type { EntityRecord, SpellingIssue } from '@/types/studio';
+import type {
+  CanonConflict,
+  EditorWidthPreset,
+  EntityRecord,
+  ManuscriptFontId,
+  SpellingIssue,
+} from '@/types/studio';
 
-export const BookEditor: React.FC = () => {
+interface BookEditorProps {
+  typographyOpen?: boolean;
+  setTypographyOpen?: (open: boolean) => void;
+}
+
+interface IssueSnapshot {
+  conflicts: CanonConflict[];
+  spellingIssues: SpellingIssue[];
+}
+
+interface ActiveIssuePopover {
+  kind: 'conflict' | 'spelling';
+  id: string;
+  from: number;
+  to: number;
+  top: number;
+  left: number;
+}
+
+const FONT_STACKS: Record<ManuscriptFontId, string> = {
+  newsreader: "'Newsreader', Georgia, serif",
+  literata: "'Literata', Georgia, serif",
+  lora: "'Lora', Georgia, serif",
+  merriweather: "'Merriweather', Georgia, serif",
+  'source-serif': "'Source Serif 4', Georgia, serif",
+  inter: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+  'jetbrains-mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+  system: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+};
+
+const WIDTH_CLASSES: Record<EditorWidthPreset, string> = {
+  narrow: 'max-w-[560px]',
+  medium: 'max-w-[680px]',
+  wide: 'max-w-[800px]',
+};
+
+const inlineIssuesKey = new PluginKey('inlineIssues');
+
+function findTermPositionsInBlock(
+  blockNode: any,
+  blockStartPos: number,
+  term: string
+): Array<{ from: number; to: number }> {
+  if (!term) return [];
+  const lowerTerm = term.toLowerCase();
+  const segments: Array<{ text: string; pos: number }> = [];
+  let fullText = '';
+
+  blockNode.descendants((child: any, relPos: number) => {
+    if (child.isText && child.text) {
+      segments.push({ text: child.text, pos: blockStartPos + 1 + relPos });
+      fullText += child.text;
+    }
+  });
+
+  if (!fullText) return [];
+  const lowerFull = fullText.toLowerCase();
+  const results: Array<{ from: number; to: number }> = [];
+  let searchFrom = 0;
+
+  while (searchFrom < lowerFull.length) {
+    const idx = lowerFull.indexOf(lowerTerm, searchFrom);
+    if (idx === -1) break;
+
+    const matchEnd = idx + lowerTerm.length;
+    let docFrom = -1;
+    let docTo = -1;
+    let cursor = 0;
+
+    for (const seg of segments) {
+      const segEnd = cursor + seg.text.length;
+      if (docFrom === -1 && idx >= cursor && idx < segEnd) {
+        docFrom = seg.pos + (idx - cursor);
+      }
+      if (docTo === -1 && matchEnd > cursor && matchEnd <= segEnd) {
+        docTo = seg.pos + (matchEnd - cursor);
+      }
+      cursor = segEnd;
+    }
+
+    if (docFrom !== -1 && docTo !== -1) {
+      results.push({ from: docFrom, to: docTo });
+    }
+    searchFrom = matchEnd;
+  }
+
+  return results;
+}
+
+function buildIssueDecorations(doc: any, snapshot: IssueSnapshot): DecorationSet {
+  const decorations: Decoration[] = [];
+
+  doc.descendants((node: any, pos: number) => {
+    if (!node.isTextblock) return true;
+
+    for (const conflict of snapshot.conflicts) {
+      if (conflict.status !== 'contradiction') continue;
+      const matches = findTermPositionsInBlock(node, pos, conflict.conflictingText);
+      for (const m of matches) {
+        decorations.push(
+          Decoration.inline(m.from, m.to, {
+            class: 'inline-issue-danger',
+            'data-issue-kind': 'conflict',
+            'data-issue-id': conflict.id,
+            'data-from': String(m.from),
+            'data-to': String(m.to),
+          })
+        );
+      }
+    }
+
+    for (const issue of snapshot.spellingIssues) {
+      const matches = findTermPositionsInBlock(node, pos, issue.word);
+      for (const m of matches) {
+        decorations.push(
+          Decoration.inline(m.from, m.to, {
+            class: 'inline-issue-warning',
+            'data-issue-kind': 'spelling',
+            'data-issue-id': issue.id,
+            'data-from': String(m.from),
+            'data-to': String(m.to),
+          })
+        );
+      }
+    }
+
+    return false;
+  });
+
+  return DecorationSet.create(doc, decorations);
+}
+
+export const BookEditor: React.FC<BookEditorProps> = ({
+  typographyOpen: controlledTypoOpen,
+  setTypographyOpen: setControlledTypoOpen,
+}) => {
   const {
     scenes,
     activeSceneId,
     entities,
     conflicts,
     editorMode,
-    setEditorMode,
+    globalSettings,
+    bookTypographyOverride,
+    isSaving,
+    lastSavedAt,
+    selectScene,
     updateSceneContent,
     fixSpellingIssue,
     resolveConflictUpdateCanon,
@@ -38,26 +182,92 @@ export const BookEditor: React.FC = () => {
     resolveConflictDisguise,
     openEntityDossier,
     highlightedParagraph,
-    highlightConflictWord,
   } = useStudioStore();
 
   const scene = scenes[activeSceneId];
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const editorWrapperRef = useRef<HTMLDivElement>(null);
 
-  const [dropCap, setDropCap] = useState(true);
+  const [localTypoOpen, setLocalTypoOpen] = useState(false);
+  const typoOpen = controlledTypoOpen ?? localTypoOpen;
+  const setTypoOpen = setControlledTypoOpen ?? setLocalTypoOpen;
+
+  const [ignoredIds, setIgnoredIds] = useState<Record<string, boolean>>({});
   const [selectionToolbarPos, setSelectionToolbarPos] = useState<{
     top: number;
     left: number;
   } | null>(null);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
-  const [activeSpellingPopover, setActiveSpellingPopover] = useState<SpellingIssue | null>(null);
-  const [paragraphTops, setParagraphTops] = useState<Record<number, number>>({});
+  const [issuePopover, setIssuePopover] = useState<ActiveIssuePopover | null>(null);
 
-  const sceneConflicts = useMemo(
-    () => conflicts.filter((c) => c.sceneId === activeSceneId),
-    [conflicts, activeSceneId]
+  const typography = bookTypographyOverride || globalSettings.typography;
+
+  // Apply live typography settings via root CSS variables (zero inline color styles)
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--editor-font-family', FONT_STACKS[typography.fontFamily]);
+    root.style.setProperty('--editor-font-size', `${typography.fontSize}px`);
+    root.style.setProperty('--editor-line-height', String(typography.lineHeight));
+    root.style.setProperty('--editor-p-spacing', `${typography.paragraphSpacing}em`);
+    root.style.setProperty('--editor-text-align', typography.textAlign);
+  }, [typography]);
+
+  const activeConflicts = useMemo(
+    () =>
+      conflicts.filter(
+        (c) =>
+          c.sceneId === activeSceneId &&
+          c.status === 'contradiction' &&
+          !ignoredIds[c.id]
+      ),
+    [conflicts, activeSceneId, ignoredIds]
+  );
+
+  const activeSpellingIssues = useMemo(
+    () => (scene?.spellingIssues || []).filter((i) => !ignoredIds[i.id]),
+    [scene?.spellingIssues, ignoredIds]
+  );
+
+  const issuesSnapshotRef = useRef<IssueSnapshot>({
+    conflicts: activeConflicts,
+    spellingIssues: activeSpellingIssues,
+  });
+  issuesSnapshotRef.current = {
+    conflicts: activeConflicts,
+    spellingIssues: activeSpellingIssues,
+  };
+
+  const issuesExtension = useMemo(
+    () =>
+      Extension.create({
+        name: 'inlineIssues',
+        addProseMirrorPlugins() {
+          return [
+            new Plugin({
+              key: inlineIssuesKey,
+              state: {
+                init: (_config, state) =>
+                  buildIssueDecorations(state.doc, issuesSnapshotRef.current),
+                apply: (tr, oldSet, _oldState, newState) => {
+                  if (tr.docChanged || tr.getMeta('refreshIssues')) {
+                    return buildIssueDecorations(
+                      newState.doc,
+                      issuesSnapshotRef.current
+                    );
+                  }
+                  return oldSet;
+                },
+              },
+              props: {
+                decorations(state) {
+                  return this.getState(state);
+                },
+              },
+            }),
+          ];
+        },
+      }),
+    []
   );
 
   const editor = useEditor({
@@ -67,8 +277,9 @@ export const BookEditor: React.FC = () => {
       }),
       Underline,
       Placeholder.configure({
-        placeholder: 'Write your scene… Type / for structural blocks or @ to link an entity.',
+        placeholder: 'Begin writing… Type / for blocks or @ to link a character.',
       }),
+      issuesExtension,
     ],
     content: scene?.contentHtml || '',
     onUpdate: ({ editor: ed }) => {
@@ -76,7 +287,6 @@ export const BookEditor: React.FC = () => {
       const html = ed.getHTML();
       updateSceneContent(scene.id, html);
 
-      // Detect slash command or @mention trigger
       const { from } = ed.state.selection;
       const textBefore = ed.state.doc.textBetween(Math.max(0, from - 24), from, '\n');
       if (textBefore.endsWith('/')) {
@@ -101,13 +311,20 @@ export const BookEditor: React.FC = () => {
       const coords = ed.view.coordsAtPos(from);
       const wrapperRect = editorWrapperRef.current.getBoundingClientRect();
       setSelectionToolbarPos({
-        top: Math.max(8, coords.top - wrapperRect.top - 44),
-        left: Math.max(12, Math.min(wrapperRect.width - 280, coords.left - wrapperRect.left)),
+        top: Math.max(8, coords.top - wrapperRect.top - 48),
+        left: Math.max(
+          12,
+          Math.min(wrapperRect.width - 280, coords.left - wrapperRect.left)
+        ),
       });
     },
   });
 
-  // Sync editor content when switching scenes
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta('refreshIssues', true));
+  }, [editor, activeConflicts, activeSpellingIssues, activeSceneId]);
+
   useEffect(() => {
     if (editor && scene && editor.getHTML() !== scene.contentHtml) {
       editor.commands.setContent(scene.contentHtml, false);
@@ -115,37 +332,16 @@ export const BookEditor: React.FC = () => {
     setSelectionToolbarPos(null);
     setSlashMenuOpen(false);
     setMentionQuery(null);
-    setActiveSpellingPopover(null);
+    setIssuePopover(null);
   }, [activeSceneId, scene?.contentHtml, editor]);
 
-  // Measure paragraph vertical offsets for aligned Margin Conflict Pins
-  const recomputeParagraphPositions = useCallback(() => {
-    if (!editorWrapperRef.current) return;
-    const paragraphs = editorWrapperRef.current.querySelectorAll('.ProseMirror p');
-    const wrapperRect = editorWrapperRef.current.getBoundingClientRect();
-    const map: Record<number, number> = {};
-    paragraphs.forEach((p, idx) => {
-      const rect = p.getBoundingClientRect();
-      map[idx + 1] = rect.top - wrapperRect.top;
-    });
-    setParagraphTops(map);
-  }, []);
-
-  useEffect(() => {
-    const timer = setTimeout(recomputeParagraphPositions, 60);
-    window.addEventListener('resize', recomputeParagraphPositions);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener('resize', recomputeParagraphPositions);
-    };
-  }, [activeSceneId, scene?.contentHtml, editorMode, recomputeParagraphPositions]);
-
-  // Smooth scroll & flash when clicking a Citation badge or "Fix Text"
   useEffect(() => {
     if (!highlightedParagraph || highlightedParagraph.sceneId !== activeSceneId) return;
     if (!editorWrapperRef.current) return;
     const paragraphs = editorWrapperRef.current.querySelectorAll('.ProseMirror p');
-    const target = paragraphs[highlightedParagraph.paragraphIndex - 1] as HTMLElement | undefined;
+    const target = paragraphs[highlightedParagraph.paragraphIndex - 1] as
+      | HTMLElement
+      | undefined;
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       target.classList.remove('citation-flash');
@@ -154,20 +350,48 @@ export const BookEditor: React.FC = () => {
     }
   }, [highlightedParagraph, activeSceneId]);
 
-  // Highlight conflicting text in editor when "Fix Text" is clicked
   useEffect(() => {
-    if (!highlightConflictWord || highlightConflictWord.sceneId !== activeSceneId || !editor) return;
-    const text = editor.getText();
-    const idx = text.toLowerCase().indexOf(highlightConflictWord.word.toLowerCase());
-    if (idx >= 0) {
-      // Approximate selection in ProseMirror
-      editor.commands.focus();
-    }
-  }, [highlightConflictWord, activeSceneId, editor]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIssuePopover(null);
+        setSlashMenuOpen(false);
+        setMentionQuery(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-  // Cmd/Ctrl + Click on @Entity mentions inside prose
   const handleEditorClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
+
+    const issueEl = target.closest('[data-issue-id]') as HTMLElement | null;
+    if (issueEl && editorWrapperRef.current) {
+      const kind = issueEl.getAttribute('data-issue-kind') as 'conflict' | 'spelling';
+      const id = issueEl.getAttribute('data-issue-id') || '';
+      const from = Number(issueEl.getAttribute('data-from') || '0');
+      const to = Number(issueEl.getAttribute('data-to') || '0');
+      const rect = issueEl.getBoundingClientRect();
+      const wrapperRect = editorWrapperRef.current.getBoundingClientRect();
+
+      setIssuePopover({
+        kind,
+        id,
+        from,
+        to,
+        top: rect.bottom - wrapperRect.top + 8,
+        left: Math.max(
+          16,
+          Math.min(wrapperRect.width - 320, rect.left - wrapperRect.left)
+        ),
+      });
+      return;
+    }
+
+    if (issuePopover) {
+      setIssuePopover(null);
+    }
+
     const mentionEl = target.closest('[data-entity-id]') as HTMLElement | null;
     if (mentionEl && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -204,7 +428,11 @@ export const BookEditor: React.FC = () => {
     } else if (cmd === 'break') {
       editor.chain().focus().setHorizontalRule().run();
     } else if (cmd === 'dateline') {
-      editor.chain().focus().insertContent(`<p><em>${scene?.dateline || 'Date — Location'}</em></p>`).run();
+      editor
+        .chain()
+        .focus()
+        .insertContent(`<p><em>${scene?.dateline || 'Date — Location'}</em></p>`)
+        .run();
     }
     setSlashMenuOpen(false);
   };
@@ -216,503 +444,360 @@ export const BookEditor: React.FC = () => {
     );
   }, [mentionQuery, entities]);
 
+  const activeConflict =
+    issuePopover?.kind === 'conflict'
+      ? activeConflicts.find((c) => c.id === issuePopover.id)
+      : undefined;
+  const activeSpelling =
+    issuePopover?.kind === 'spelling'
+      ? activeSpellingIssues.find((s) => s.id === issuePopover.id)
+      : undefined;
+
+  const handleAcceptConflictFix = async () => {
+    if (!activeConflict || !issuePopover || !editor) return;
+    const replacement = activeConflict.conflictingText.toLowerCase().includes('eyes')
+      ? `${activeConflict.establishedValue.toLowerCase()} eyes`
+      : activeConflict.establishedValue;
+
+    editor
+      .chain()
+      .focus()
+      .insertContentAt({ from: issuePopover.from, to: issuePopover.to }, replacement)
+      .run();
+
+    await resolveConflictFixText(activeConflict.id);
+    setIgnoredIds((prev) => ({ ...prev, [activeConflict.id]: true }));
+    setIssuePopover(null);
+  };
+
+  const handleUpdateStoryTrait = async () => {
+    if (!activeConflict) return;
+    await resolveConflictUpdateCanon(activeConflict.id);
+    setIssuePopover(null);
+  };
+
+  const handleIgnoreConflict = async () => {
+    if (!activeConflict) return;
+    await resolveConflictDisguise(activeConflict.id);
+    setIgnoredIds((prev) => ({ ...prev, [activeConflict.id]: true }));
+    setIssuePopover(null);
+  };
+
+  const widthClass = WIDTH_CLASSES[typography.editorWidth];
+
   if (!scene) {
+    const firstScene = Object.values(scenes)[0];
     return (
-      <div className="flex-1 flex items-center justify-center text-sm" style={{ color: 'var(--ink-muted)' }}>
-        Select a scene from the Manuscript Binder.
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 bg-bg text-center">
+        <p className="text-sm text-text-muted">No scene is open right now.</p>
+        {firstScene && (
+          <button
+            type="button"
+            onClick={() => selectScene(firstScene.id)}
+            className="px-3 py-1.5 rounded-control bg-accent text-bg text-sm font-medium hover:opacity-90 transition-opacity duration-ui"
+          >
+            Open {firstScene.title}
+          </button>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="flex-1 h-full flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: 'var(--bg-canvas)' }}>
-      {/* Top Micro-Ribbon */}
-      <div
-        className="h-9 px-4 border-b flex items-center justify-between text-[11.5px] shrink-0"
-        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          {/* View Mode Switch: Draft vs Typeset */}
-          <div
-            className="flex items-center p-0.5 rounded border"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
-          >
-            <button
-              onClick={() => setEditorMode('draft')}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
-                editorMode === 'draft' ? 'shadow-sm' : 'opacity-65 hover:opacity-100'
-              }`}
-              style={
-                editorMode === 'draft'
-                  ? { backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-primary)' }
-                  : { color: 'var(--ink-muted)' }
-              }
-            >
-              <FileText className="w-3 h-3" />
-              <span>Draft</span>
-            </button>
-            <button
-              onClick={() => setEditorMode('typeset')}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
-                editorMode === 'typeset' ? 'shadow-sm' : 'opacity-65 hover:opacity-100'
-              }`}
-              style={
-                editorMode === 'typeset'
-                  ? { backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-primary)' }
-                  : { color: 'var(--ink-muted)' }
-              }
-            >
-              <BookOpen className="w-3 h-3" />
-              <span>Typeset Preview</span>
-            </button>
-          </div>
-
-          {editorMode === 'typeset' && (
-            <button
-              onClick={() => setDropCap((d) => !d)}
-              className="px-2 py-0.5 rounded border text-[11px]"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                color: dropCap ? 'var(--ink-primary)' : 'var(--ink-muted)',
-              }}
-            >
-              Drop Cap: {dropCap ? 'On' : 'Off'}
-            </button>
-          )}
-
-          {/* Quick structural inserts */}
-          <div className="hidden md:flex items-center gap-1 pl-2 border-l" style={{ borderColor: 'var(--border-subtle)' }}>
-            <button
-              onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-              className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/5 text-[11px]"
-              style={{ color: 'var(--ink-muted)' }}
-              title="Insert Epigraph / Letter Blockquote"
-            >
-              Epigraph
-            </button>
-            <button
-              onClick={() => editor?.chain().focus().setHorizontalRule().run()}
-              className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/5 text-[11px]"
-              style={{ color: 'var(--ink-muted)' }}
-              title="Insert Ornamental Scene Break (* * *)"
-            >
-              * * *
-            </button>
-          </div>
-        </div>
-
-        {/* Scene Cast Quick-Links + Copy-Edit Counter */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="hidden lg:flex items-center gap-1">
-            {scene.castIds.map((cid) => {
-              const ent = entities[cid];
-              if (!ent) return null;
-              return (
-                <button
-                  key={cid}
-                  onClick={() => openEntityDossier(cid)}
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] hover:opacity-80 transition-opacity"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--ink-primary)',
-                  }}
-                  title={`Open ${ent.name} Dossier (or Ctrl/Cmd + Click @mention)`}
-                >
-                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: ent.color }} />
-                  <span>{ent.name.split(' ')[0]}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {scene.spellingIssues.length > 0 && (
-            <button
-              onClick={() => setActiveSpellingPopover(scene.spellingIssues[0])}
-              className="flex items-center gap-1 px-2 py-0.5 rounded border border-canon-amber/40 bg-canon-amber/10 text-canon-amber text-[11px] font-medium"
-              title="Surface-level spelling & grammar issues (one-click dictionary fix)"
-            >
-              <SpellCheck className="w-3 h-3" />
-              <span>{scene.spellingIssues.length} Copy-Edit</span>
-            </button>
-          )}
-        </div>
+    <div className="flex-1 h-full flex flex-col min-w-0 bg-bg overflow-hidden relative">
+      {/* Quiet Editor Header Strip for Text & style */}
+      <div className="h-10 px-6 flex items-center justify-end shrink-0">
+        <button
+          type="button"
+          onClick={() => setTypoOpen(!typoOpen)}
+          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-control text-xs transition-colors duration-ui ${
+            typoOpen
+              ? 'bg-surface text-text'
+              : 'text-text-muted hover:text-text hover:bg-surface'
+          }`}
+        >
+          <Type className="w-4 h-4" strokeWidth={1.5} />
+          <span>Text & style</span>
+        </button>
       </div>
 
-      {/* Main Scrollable Book Canvas + Margin Linter */}
+      <TypographyPopover open={typoOpen} onClose={() => setTypoOpen(false)} />
+
+      {/* Scrollable Manuscript Canvas */}
       <div
-        ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto px-6 md:px-10 py-10 relative"
+        className="flex-1 overflow-y-auto px-6 sm:px-10 py-8 relative"
         onClick={handleEditorClick}
       >
-        <div className="max-w-[1040px] mx-auto flex gap-8 items-start">
-          {/* Centered Book Column (68ch max line width) */}
-          <div
-            ref={editorWrapperRef}
-            className={`relative w-full max-w-[68ch] mx-auto ${
-              editorMode === 'typeset'
-                ? 'px-10 py-12 border shadow-sm rounded-sm'
-                : 'px-2'
-            }`}
-            style={
-              editorMode === 'typeset'
-                ? {
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--border-subtle)',
-                  }
-                : undefined
-            }
-          >
-            {/* Typeset Running Header */}
-            {editorMode === 'typeset' && (
-              <div
-                className="flex items-center justify-between text-[10.5px] uppercase tracking-widest pb-6 mb-6 border-b font-sans"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
-              >
-                <span>{scene.chapterNumber > 0 ? `Chapter ${scene.chapterNumber}` : 'Front Matter'}</span>
-                <span>{scene.title}</span>
+        <div
+          ref={editorWrapperRef}
+          className={`relative w-full ${widthClass} mx-auto ${
+            editorMode === 'typeset'
+              ? 'px-10 py-12 rounded-surface border border-border bg-surface/40'
+              : ''
+          }`}
+        >
+          {/* Chapter Title & Quiet Scene Header */}
+          <header className="mb-10">
+            {scene.chapterNumber > 0 && scene.chapterNumber <= 15 && (
+              <div className="text-xs font-medium text-text-muted mb-1 tabular-nums">
+                Chapter {scene.chapterNumber}
               </div>
             )}
-
-            {/* Chapter / Scene Header Block */}
-            <div className="mb-8">
-              {scene.chapterNumber > 0 && scene.chapterNumber <= 15 && (
-                <div
-                  className="text-[11px] font-sans font-semibold uppercase tracking-[0.18em] mb-1.5"
-                  style={{ color: 'var(--ink-muted)' }}
-                >
-                  Chapter {scene.chapterNumber}
-                </div>
-              )}
-              <h1
-                className="font-serif text-[28px] font-semibold tracking-tight leading-tight mb-2"
-                style={{ color: 'var(--ink-primary)' }}
-              >
-                {scene.title}
-              </h1>
-              <div
-                className="text-[12px] font-serif italic"
-                style={{ color: 'var(--ink-muted)' }}
-              >
+            <h1 className="font-serif text-xl font-semibold text-text">
+              {scene.title}
+            </h1>
+            {scene.dateline && (
+              <div className="mt-1.5 text-sm font-serif italic text-text-muted">
                 {scene.dateline}
               </div>
+            )}
+            {scene.epigraph && (
+              <blockquote className="mt-6 pl-4 border-l-2 border-border font-serif italic text-base text-text-muted">
+                {scene.epigraph}
+              </blockquote>
+            )}
+          </header>
 
-              {scene.epigraph && (
-                <blockquote
-                  className="mt-5 pl-4 border-l-2 font-serif italic text-[14.5px] leading-relaxed"
-                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
+          {/* Minimal Floating Selection Toolbar */}
+          {selectionToolbarPos && editor && (
+            <div
+              className="absolute z-30 flex items-center gap-0.5 p-1 rounded-surface border border-border bg-bg shadow-float transition-opacity duration-ui"
+              style={{
+                top: `${selectionToolbarPos.top}px`,
+                left: `${selectionToolbarPos.left}px`,
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <ToolbarBtn
+                active={editor.isActive('bold')}
+                onClick={() => editor.chain().focus().toggleBold().run()}
+                title="Bold"
+              >
+                <Bold className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('italic')}
+                onClick={() => editor.chain().focus().toggleItalic().run()}
+                title="Italic"
+              >
+                <Italic className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('underline')}
+                onClick={() => editor.chain().focus().toggleUnderline().run()}
+                title="Underline"
+              >
+                <UnderlineIcon className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('strike')}
+                onClick={() => editor.chain().focus().toggleStrike().run()}
+                title="Strikethrough"
+              >
+                <Strikethrough className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <div className="w-px h-4 mx-1 bg-border" />
+              <ToolbarBtn
+                active={editor.isActive('heading', { level: 1 })}
+                onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
+                title="Heading 1"
+              >
+                <Heading1 className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('heading', { level: 2 })}
+                onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
+                title="Heading 2"
+              >
+                <Heading2 className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('heading', { level: 3 })}
+                onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
+                title="Heading 3"
+              >
+                <Heading3 className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={editor.isActive('blockquote')}
+                onClick={() => editor.chain().focus().toggleBlockquote().run()}
+                title="Quote"
+              >
+                <Quote className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+              <ToolbarBtn
+                active={false}
+                onClick={() => editor.chain().focus().setHorizontalRule().run()}
+                title="Scene break"
+              >
+                <Minus className="w-4 h-4" strokeWidth={1.5} />
+              </ToolbarBtn>
+            </div>
+          )}
+
+          {/* Compact 13px Slash Menu */}
+          {slashMenuOpen && (
+            <div className="mb-3 w-56 rounded-surface border border-border bg-bg shadow-float p-1 z-30 text-xs">
+              <button
+                type="button"
+                onClick={() => runSlashCommand('h1')}
+                className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface transition-colors duration-ui"
+              >
+                Section heading
+              </button>
+              <button
+                type="button"
+                onClick={() => runSlashCommand('epigraph')}
+                className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface transition-colors duration-ui"
+              >
+                Epigraph or letter
+              </button>
+              <button
+                type="button"
+                onClick={() => runSlashCommand('dateline')}
+                className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface transition-colors duration-ui"
+              >
+                Scene dateline
+              </button>
+              <button
+                type="button"
+                onClick={() => runSlashCommand('break')}
+                className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface transition-colors duration-ui"
+              >
+                Scene break (* * *)
+              </button>
+            </div>
+          )}
+
+          {/* Compact 13px @Mention Menu */}
+          {mentionQuery !== null && filteredMentions.length > 0 && (
+            <div className="mb-3 w-56 rounded-surface border border-border bg-bg shadow-float p-1 z-30 text-xs">
+              {filteredMentions.slice(0, 5).map((ent) => (
+                <button
+                  key={ent.id}
+                  type="button"
+                  onClick={() => insertEntityMention(ent)}
+                  className="w-full flex items-center justify-between px-3 py-1.5 rounded-control text-text hover:bg-surface transition-colors duration-ui"
                 >
-                  {scene.epigraph}
-                </blockquote>
+                  <span className="truncate">{ent.name}</span>
+                  <span className="text-xs text-text-muted capitalize">{ent.category}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* ProseMirror Manuscript Editor */}
+          <div
+            className={`book-editor ${editorMode === 'typeset' ? 'typeset-mode' : ''} ${
+              typography.firstLineIndent ? 'indent-first-line' : ''
+            }`}
+          >
+            <EditorContent editor={editor} />
+          </div>
+
+          {/* Inline Issue Popover */}
+          {issuePopover && (activeSpelling || activeConflict) && (
+            <div
+              role="dialog"
+              aria-label={activeConflict ? 'Continuity suggestion' : 'Spelling suggestion'}
+              className="absolute z-40 w-80 rounded-surface border border-border bg-bg shadow-float p-3 space-y-3 transition-all duration-ui"
+              style={{
+                top: `${issuePopover.top}px`,
+                left: `${issuePopover.left}px`,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {activeSpelling && (
+                <>
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium text-warning">
+                      Spelling & grammar
+                    </div>
+                    <p className="text-sm text-text">
+                      Replace <span className="line-through text-text-muted">{activeSpelling.word}</span> with{' '}
+                      <strong className="font-semibold">{activeSpelling.suggestion}</strong>
+                    </p>
+                    <p className="text-xs text-text-muted">{activeSpelling.rule}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        fixSpellingIssue(scene.id, activeSpelling.id);
+                        setIssuePopover(null);
+                      }}
+                      className="px-3 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 transition-opacity duration-ui"
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIgnoredIds((prev) => ({ ...prev, [activeSpelling.id]: true }));
+                        setIssuePopover(null);
+                      }}
+                      className="px-3 py-1.5 rounded-control text-xs font-medium text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+                    >
+                      Ignore
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {activeConflict && (
+                <>
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium text-danger">
+                      Continuity check
+                    </div>
+                    <p className="text-sm text-text leading-snug">
+                      {activeConflict.entityName}’s {activeConflict.attribute.toLowerCase()} was{' '}
+                      <strong className="font-semibold">{activeConflict.establishedValue}</strong> in
+                      Chapters {activeConflict.establishedFromChapter}–{activeConflict.establishedUntilChapter}.
+                    </p>
+                    <p className="text-xs text-text-muted">
+                      Suggestion: change “{activeConflict.conflictingText}” to{' '}
+                      {activeConflict.establishedValue.toLowerCase()} eyes, or update the story from Chapter{' '}
+                      {activeConflict.chapterNumber}.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAcceptConflictFix}
+                      className="px-3 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 transition-opacity duration-ui"
+                    >
+                      Accept “{activeConflict.establishedValue}”
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUpdateStoryTrait}
+                      className="px-3 py-1.5 rounded-control border border-border text-xs font-medium text-text hover:bg-surface transition-colors duration-ui"
+                    >
+                      Update story
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleIgnoreConflict}
+                      className="px-3 py-1.5 rounded-control text-xs font-medium text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+                    >
+                      Ignore
+                    </button>
+                  </div>
+                </>
               )}
             </div>
-
-            {/* Floating Selection Toolbar (Bold, Italic, Underline, Strike, H1-H3, Quote, Break) */}
-            {selectionToolbarPos && editor && (
-              <div
-                className="absolute z-30 flex items-center gap-0.5 px-1.5 py-1 rounded-md border shadow-md"
-                style={{
-                  top: `${selectionToolbarPos.top}px`,
-                  left: `${selectionToolbarPos.left}px`,
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-                onMouseDown={(e) => e.preventDefault()}
-              >
-                <ToolbarBtn
-                  active={editor.isActive('bold')}
-                  onClick={() => editor.chain().focus().toggleBold().run()}
-                  title="Bold"
-                >
-                  <Bold className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('italic')}
-                  onClick={() => editor.chain().focus().toggleItalic().run()}
-                  title="Italic"
-                >
-                  <Italic className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('underline')}
-                  onClick={() => editor.chain().focus().toggleUnderline().run()}
-                  title="Underline"
-                >
-                  <UnderlineIcon className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('strike')}
-                  onClick={() => editor.chain().focus().toggleStrike().run()}
-                  title="Strikethrough"
-                >
-                  <Strikethrough className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <div className="w-px h-4 mx-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
-                <ToolbarBtn
-                  active={editor.isActive('heading', { level: 1 })}
-                  onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
-                  title="Heading 1"
-                >
-                  <Heading1 className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('heading', { level: 2 })}
-                  onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
-                  title="Heading 2"
-                >
-                  <Heading2 className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('heading', { level: 3 })}
-                  onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
-                  title="Heading 3"
-                >
-                  <Heading3 className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={editor.isActive('blockquote')}
-                  onClick={() => editor.chain().focus().toggleBlockquote().run()}
-                  title="Epigraph / Letter Blockquote"
-                >
-                  <Quote className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-                <ToolbarBtn
-                  active={false}
-                  onClick={() => editor.chain().focus().setHorizontalRule().run()}
-                  title="Ornamental Scene Break (* * *)"
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </ToolbarBtn>
-              </div>
-            )}
-
-            {/* Slash Command Menu */}
-            {slashMenuOpen && (
-              <div
-                className="mb-3 w-64 rounded-md border shadow-md p-1 z-30"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              >
-                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
-                  Insert Structural Block
-                </div>
-                <button
-                  onClick={() => runSlashCommand('h1')}
-                  className="w-full text-left px-2 py-1.5 rounded text-[12px] hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  Chapter / Section Header
-                </button>
-                <button
-                  onClick={() => runSlashCommand('epigraph')}
-                  className="w-full text-left px-2 py-1.5 rounded text-[12px] hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  Epigraph / Letter Blockquote
-                </button>
-                <button
-                  onClick={() => runSlashCommand('dateline')}
-                  className="w-full text-left px-2 py-1.5 rounded text-[12px] hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  Scene Dateline Stamp
-                </button>
-                <button
-                  onClick={() => runSlashCommand('break')}
-                  className="w-full text-left px-2 py-1.5 rounded text-[12px] hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  Ornamental Scene Break (* * *)
-                </button>
-              </div>
-            )}
-
-            {/* Quiet @Entity Autocomplete Popover */}
-            {mentionQuery !== null && filteredMentions.length > 0 && (
-              <div
-                className="mb-3 w-64 rounded-md border shadow-md p-1 z-30"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              >
-                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
-                  Link Canon Entity
-                </div>
-                {filteredMentions.slice(0, 5).map((ent) => (
-                  <button
-                    key={ent.id}
-                    onClick={() => insertEntityMention(ent)}
-                    className="w-full flex items-center justify-between px-2 py-1.5 rounded text-[12px] hover:bg-black/5 dark:hover:bg-white/5"
-                  >
-                    <span className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: ent.color }} />
-                      <span>{ent.name}</span>
-                    </span>
-                    <span className="text-[10px] uppercase" style={{ color: 'var(--ink-muted)' }}>
-                      {ent.category}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* TipTap ProseMirror Editor */}
-            <div
-              className={`book-editor ${editorMode === 'typeset' ? 'typeset-mode' : ''} ${
-                dropCap && editorMode === 'typeset' ? 'drop-cap-active' : ''
-              }`}
-            >
-              <EditorContent editor={editor} />
-            </div>
-
-            {/* Surface-Level Copy-Edit Popover (Spelling / Grammar Dictionary Fix Only) */}
-            {(activeSpellingPopover || scene.spellingIssues.length > 0) && (
-              <div
-                className="mt-8 p-3 rounded border"
-                style={{
-                  backgroundColor: 'var(--bg-sidebar)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
-                    <SpellCheck className="w-3.5 h-3.5 text-canon-amber" />
-                    <span>Copy-Edit Dictionary Checks (No Prose Rewrites)</span>
-                  </div>
-                  {activeSpellingPopover && (
-                    <button
-                      onClick={() => setActiveSpellingPopover(null)}
-                      className="text-[11px]"
-                      style={{ color: 'var(--ink-muted)' }}
-                    >
-                      Collapse
-                    </button>
-                  )}
-                </div>
-                <div className="space-y-1.5">
-                  {scene.spellingIssues.map((issue) => (
-                    <div
-                      key={issue.id}
-                      className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded border text-[12px]"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-subtle)',
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <span className="font-mono text-[11px] mr-2" style={{ color: 'var(--ink-muted)' }}>
-                          ¶{issue.paragraphIndex}
-                        </span>
-                        <span className="line-through text-canon-crimson mr-1.5">{issue.word}</span>
-                        <span className="mr-2">→</span>
-                        <strong className="text-canon-sage">{issue.suggestion}</strong>
-                        <span className="ml-2 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                          ({issue.rule})
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => fixSpellingIssue(scene.id, issue.id)}
-                        className="px-2 py-1 rounded border text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/5 shrink-0"
-                        style={{ borderColor: 'var(--border-subtle)' }}
-                      >
-                        Apply Fix
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Right Margin Column: Horizontally Aligned Canon Conflict Pins */}
-          <div className="w-[270px] shrink-0 relative hidden xl:block min-h-[420px]">
-            {sceneConflicts.map((conflict) => {
-              const topOffset = paragraphTops[conflict.paragraphIndex] ?? 120;
-              const isResolved = conflict.status === 'resolved';
-              const isDisguise = conflict.status === 'disguise';
-
-              return (
-                <div
-                  key={conflict.id}
-                  className="absolute left-0 right-0 rounded-md border p-3 shadow-sm transition-all"
-                  style={{
-                    top: `${Math.max(0, topOffset - 6)}px`,
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: isResolved
-                      ? '#15803D'
-                      : isDisguise
-                        ? '#D97706'
-                        : '#DC2626',
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-2 mb-2">
-                    <div className="flex items-center gap-1.5">
-                      {isResolved ? (
-                        <Check className="w-3.5 h-3.5 text-canon-sage shrink-0" />
-                      ) : isDisguise ? (
-                        <EyeOff className="w-3.5 h-3.5 text-canon-amber shrink-0" />
-                      ) : (
-                        <AlertTriangle className="w-3.5 h-3.5 text-canon-crimson shrink-0" />
-                      )}
-                      <span
-                        className={`text-[11px] font-semibold uppercase tracking-wider ${
-                          isResolved
-                            ? 'text-canon-sage'
-                            : isDisguise
-                              ? 'text-canon-amber'
-                              : 'text-canon-crimson'
-                        }`}
-                      >
-                        {isResolved
-                          ? 'Canon Updated'
-                          : isDisguise
-                            ? 'In-Universe Lie'
-                            : `Conflict · ¶${conflict.paragraphIndex}`}
-                      </span>
-                    </div>
-                  </div>
-
-                  <p className="text-[12px] leading-snug mb-2.5" style={{ color: 'var(--ink-primary)' }}>
-                    {conflict.note ? (
-                      conflict.note
-                    ) : (
-                      <>
-                        <strong>{conflict.entityName}’s {conflict.attribute}</strong> is{' '}
-                        <strong className="text-canon-sage">{conflict.establishedValue}</strong>{' '}
-                        (Ch. {conflict.establishedFromChapter}–{conflict.establishedUntilChapter}),
-                        but this passage states{' '}
-                        <strong className="text-canon-crimson">“{conflict.conflictingText}”</strong>.
-                      </>
-                    )}
-                  </p>
-
-                  {conflict.status === 'contradiction' && (
-                    <div className="flex flex-col gap-1.5">
-                      <button
-                        onClick={() => resolveConflictUpdateCanon(conflict.id)}
-                        className="w-full text-left px-2.5 py-1.5 rounded border text-[11px] font-medium hover:bg-canon-sage/10 transition-colors border-canon-sage/40 text-canon-sage"
-                      >
-                        Update Canon from Ch. {conflict.chapterNumber}
-                      </button>
-                      <button
-                        onClick={() => resolveConflictFixText(conflict.id)}
-                        className="w-full text-left px-2.5 py-1.5 rounded border text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-primary)' }}
-                      >
-                        Fix Text to “{conflict.establishedValue}”
-                      </button>
-                      <button
-                        onClick={() => resolveConflictDisguise(conflict.id)}
-                        className="w-full text-left px-2.5 py-1.5 rounded border text-[11px] font-medium hover:bg-canon-amber/10 transition-colors border-canon-amber/40 text-canon-amber"
-                      >
-                        Mark as Disguise / Lie
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          )}
         </div>
       </div>
+
+      {/* Quiet Bottom Status Line */}
+      <footer className="h-9 px-6 flex items-center justify-center shrink-0">
+        <div className={`w-full ${widthClass} flex items-center justify-between text-xs text-text-muted tabular-nums`}>
+          <span>{scene.wordCount.toLocaleString()} words</span>
+          <span>{isSaving ? 'Saving…' : lastSavedAt}</span>
+        </div>
+      </footer>
     </div>
   );
 };
@@ -724,12 +809,15 @@ const ToolbarBtn: React.FC<{
   children: React.ReactNode;
 }> = ({ active, onClick, title, children }) => (
   <button
+    type="button"
     onClick={onClick}
     title={title}
-    className={`p-1.5 rounded transition-colors ${
-      active ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/5'
+    aria-label={title}
+    className={`p-1.5 rounded-control transition-colors duration-ui ${
+      active
+        ? 'bg-surface text-text'
+        : 'text-text-muted hover:text-text hover:bg-surface'
     }`}
-    style={{ color: 'var(--ink-primary)' }}
   >
     {children}
   </button>

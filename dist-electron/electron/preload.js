@@ -9,6 +9,18 @@ const electronAPI = {
         isMaximized: () => electron_1.ipcRenderer.invoke('window:isMaximized'),
         getPlatform: () => electron_1.ipcRenderer.invoke('window:getPlatform'),
     },
+    library: {
+        listBooks: () => electron_1.ipcRenderer.invoke('library:listBooks'),
+        createBook: (input) => electron_1.ipcRenderer.invoke('library:createBook', input),
+        loadBook: (bookId) => electron_1.ipcRenderer.invoke('library:loadBook', bookId),
+        saveBook: (book) => electron_1.ipcRenderer.invoke('library:saveBook', book),
+        deleteBook: (bookId) => electron_1.ipcRenderer.invoke('library:deleteBook', bookId),
+        duplicateBook: (bookId) => electron_1.ipcRenderer.invoke('library:duplicateBook', bookId),
+        exportBook: (bookId, format) => electron_1.ipcRenderer.invoke('library:exportBook', bookId, format),
+        seedSampleBook: () => electron_1.ipcRenderer.invoke('library:seedSampleBook'),
+        getSettings: () => electron_1.ipcRenderer.invoke('library:getSettings'),
+        saveSettings: (settings) => electron_1.ipcRenderer.invoke('library:saveSettings', settings),
+    },
     project: {
         load: () => electron_1.ipcRenderer.invoke('project:load'),
         saveScene: (scene) => electron_1.ipcRenderer.invoke('project:saveScene', scene),

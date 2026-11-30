@@ -1,8 +1,18 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import fs from 'fs';
 import path from 'path';
+import { JsonFileBookStorage } from './storage';
 
 const isDev = !app.isPackaged;
 let mainWindow: BrowserWindow | null = null;
+let storage: JsonFileBookStorage | null = null;
+
+function getStorage(): JsonFileBookStorage {
+  if (!storage) {
+    storage = new JsonFileBookStorage(app.getPath('userData'));
+  }
+  return storage;
+}
 
 function createWindow(): void {
   const isMac = process.platform === 'darwin';
@@ -12,7 +22,7 @@ function createWindow(): void {
     height: 920,
     minWidth: 1120,
     minHeight: 700,
-    backgroundColor: '#FAF9F6',
+    backgroundColor: '#FCFCFB',
     frame: isMac ? true : false,
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     trafficLightPosition: isMac ? { x: 14, y: 12 } : undefined,
@@ -37,6 +47,8 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
+  const bookStorage = getStorage();
+
   ipcMain.handle('window:minimize', () => {
     mainWindow?.minimize();
   });
@@ -62,7 +74,48 @@ function registerIpcHandlers(): void {
     return process.platform;
   });
 
-  // Local project & continuity IPC endpoints (designed to proxy to local Python sidecar in production)
+  // Local-first Book Library & Settings Storage IPC
+  ipcMain.handle('library:listBooks', () => bookStorage.listBooks());
+  ipcMain.handle('library:createBook', (_event, input) => bookStorage.createBook(input));
+  ipcMain.handle('library:loadBook', (_event, bookId) => bookStorage.loadBook(bookId));
+  ipcMain.handle('library:saveBook', (_event, book) => bookStorage.saveBook(book));
+  ipcMain.handle('library:deleteBook', (_event, bookId) => bookStorage.deleteBook(bookId));
+  ipcMain.handle('library:duplicateBook', (_event, bookId) =>
+    bookStorage.duplicateBook(bookId)
+  );
+  ipcMain.handle('library:seedSampleBook', () => bookStorage.seedSampleBook());
+  ipcMain.handle('library:getSettings', () => bookStorage.getSettings());
+  ipcMain.handle('library:saveSettings', (_event, settings) =>
+    bookStorage.saveSettings(settings)
+  );
+
+  ipcMain.handle('library:exportBook', async (_event, bookId, format) => {
+    const result = await bookStorage.exportBook(bookId, format);
+    if (!result.ok || !mainWindow) return result;
+
+    const ext = format === 'markdown' ? 'md' : 'json';
+    const saveDialogResult = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: result.filename,
+      filters: [
+        {
+          name: format === 'markdown' ? 'Markdown' : 'JSON',
+          extensions: [ext],
+        },
+      ],
+    });
+
+    if (saveDialogResult.canceled || !saveDialogResult.filePath) {
+      return { ...result, canceled: true };
+    }
+
+    await fs.promises.writeFile(saveDialogResult.filePath, result.content, 'utf-8');
+    return {
+      ...result,
+      filePath: saveDialogResult.filePath,
+    };
+  });
+
+  // Local project & continuity IPC endpoints (kept intact)
   ipcMain.handle('project:saveScene', async (_event, scene) => {
     return {
       ok: true,
@@ -86,8 +139,6 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('ai:analyzeParagraph', async (_event, payload) => {
-    // In full desktop deployment, this forwards to the local read-only Python NLP/Lore sidecar.
-    // Returning empty deltas here; renderer also runs deterministic local mock analyzer fallback.
     return {
       sceneId: payload?.sceneId,
       spellingIssues: [],
@@ -95,8 +146,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('ai:askLore', async (_event, query, scope) => {
-    // Forwarded to local Python RAG sidecar when connected; renderer handles deterministic fallback if null.
+  ipcMain.handle('ai:askLore', async () => {
     return null;
   });
 }

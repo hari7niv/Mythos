@@ -1,6 +1,45 @@
 export type ViewTab = 'write' | 'timeline' | 'graph';
-export type ThemeMode = 'paper' | 'matte';
+export type AppScreen = 'library' | 'editor';
+export type ThemeMode = 'paper' | 'matte' | 'sepia';
 export type EditorDisplayMode = 'draft' | 'typeset';
+
+export type ManuscriptFontId =
+  | 'newsreader'
+  | 'literata'
+  | 'lora'
+  | 'merriweather'
+  | 'source-serif'
+  | 'inter'
+  | 'jetbrains-mono'
+  | 'system';
+
+export type EditorWidthPreset = 'narrow' | 'medium' | 'wide';
+export type TextAlignMode = 'left' | 'justify';
+
+export interface TypographySettings {
+  fontFamily: ManuscriptFontId;
+  fontSize: number; // 14 - 24
+  lineHeight: number; // 1.4 - 2.0
+  paragraphSpacing: number; // 0.5 - 2.0 em
+  textAlign: TextAlignMode;
+  firstLineIndent: boolean;
+  editorWidth: EditorWidthPreset;
+}
+
+export interface GlobalSettings {
+  theme: ThemeMode;
+  typography: TypographySettings;
+}
+
+export interface TimelineFilterState {
+  characterIds: string[];
+  matchMode: 'any' | 'all';
+  chapterFrom: number;
+  chapterTo: number;
+  locationId: string;
+  povOnly: boolean;
+  hideNonMatching: boolean;
+}
 
 export type BinderSectionType =
   | 'front-matter'
@@ -139,6 +178,8 @@ export interface WorldEventBeat {
   track: string;
   summary: string;
   color: string;
+  sceneId?: string;
+  orderIndex?: number;
 }
 
 export interface LoreCitation {
@@ -173,6 +214,55 @@ export interface ProjectPayload {
   loreHistory: LoreQAEntry[];
 }
 
+export type CoverVariant = 'slate' | 'stone' | 'sage' | 'ink' | 'umber';
+
+export interface BookMeta {
+  id: string;
+  title: string;
+  author: string;
+  genre?: string;
+  coverVariant: CoverVariant;
+  wordCount: number;
+  chapterCount: number;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface BookRecord extends ProjectPayload {
+  id: string;
+  genre?: string;
+  coverVariant: CoverVariant;
+  createdAt: string;
+  updatedAt: string;
+  activeSceneId?: string;
+  expandedNodeIds?: string[];
+  typographyOverride?: TypographySettings | null;
+  themeOverride?: ThemeMode | null;
+  timelineFilters?: TimelineFilterState;
+}
+
+export interface LibraryIndex {
+  books: BookMeta[];
+  lastOpenedBookId: string | null;
+}
+
+export interface CreateBookInput {
+  title: string;
+  author: string;
+  genre?: string;
+  coverVariant?: CoverVariant;
+}
+
+export type ExportFormat = 'markdown' | 'json';
+
+export interface ExportBookResult {
+  ok: boolean;
+  canceled?: boolean;
+  filePath?: string;
+  filename: string;
+  content: string;
+}
+
 export interface AnalyzeParagraphPayload {
   sceneId: string;
   chapterNumber: number;
@@ -199,6 +289,18 @@ export interface ElectronAPI {
     close: () => Promise<void>;
     isMaximized: () => Promise<boolean>;
     getPlatform: () => Promise<string>;
+  };
+  library: {
+    listBooks: () => Promise<LibraryIndex>;
+    createBook: (input: CreateBookInput) => Promise<BookRecord>;
+    loadBook: (bookId: string) => Promise<BookRecord | null>;
+    saveBook: (book: BookRecord) => Promise<{ ok: boolean; savedAt: string }>;
+    deleteBook: (bookId: string) => Promise<{ ok: boolean }>;
+    duplicateBook: (bookId: string) => Promise<BookRecord | null>;
+    exportBook: (bookId: string, format: ExportFormat) => Promise<ExportBookResult>;
+    seedSampleBook: () => Promise<BookRecord>;
+    getSettings: () => Promise<GlobalSettings>;
+    saveSettings: (settings: GlobalSettings) => Promise<{ ok: boolean }>;
   };
   project: {
     load: () => Promise<ProjectPayload>;

@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { TopBar } from '@/components/TopBar';
+import { LibraryView } from '@/components/LibraryView';
 import { ManuscriptBinder } from '@/components/ManuscriptBinder';
 import { BookEditor } from '@/components/BookEditor';
 import { LoreDrawer } from '@/components/LoreDrawer';
@@ -11,6 +12,9 @@ import { useStudioStore } from '@/store/useStudioStore';
 
 export const App: React.FC = () => {
   const {
+    screen,
+    initLibrary,
+    flushSave,
     activeTab,
     setActiveTab,
     theme,
@@ -21,29 +25,48 @@ export const App: React.FC = () => {
     toggleLoreDrawer,
     binderWidth,
     setBinderWidth,
-    loreDrawerWidth,
-    setLoreDrawerWidth,
     setCommandPaletteOpen,
+    deletedStructureUndo,
+    undoDeleteBinderNode,
   } = useStudioStore();
 
   const draggingLeft = useRef(false);
-  const draggingRight = useRef(false);
+  const [typographyOpen, setTypographyOpen] = useState(false);
 
-  // Apply theme class to document root
+  // Load local library & global settings on startup
+  useEffect(() => {
+    initLibrary();
+  }, [initLibrary]);
+
+  // Save on window blur or unload so edits are never lost
+  useEffect(() => {
+    const handleFlush = () => {
+      flushSave();
+    };
+    window.addEventListener('blur', handleFlush);
+    window.addEventListener('beforeunload', handleFlush);
+    return () => {
+      window.removeEventListener('blur', handleFlush);
+      window.removeEventListener('beforeunload', handleFlush);
+    };
+  }, [flushSave]);
+
+  // Apply light / dark / sepia theme classes to document root
   useEffect(() => {
     const root = document.documentElement;
+    root.classList.remove('dark', 'sepia');
     if (theme === 'matte') {
       root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
+    } else if (theme === 'sepia') {
+      root.classList.add('sepia');
     }
   }, [theme]);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (active inside book editor)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
+      if (!mod || screen !== 'editor') return;
 
       if (e.key === '1') {
         e.preventDefault();
@@ -68,20 +91,17 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setActiveTab, setCommandPaletteOpen, toggleFocusMode, toggleLoreDrawer]);
+  }, [screen, setActiveTab, setCommandPaletteOpen, toggleFocusMode, toggleLoreDrawer]);
 
-  // Resizable divider handlers
+  // Resizable chapters sidebar divider
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       if (draggingLeft.current) {
         setBinderWidth(e.clientX);
-      } else if (draggingRight.current) {
-        setLoreDrawerWidth(window.innerWidth - e.clientX);
       }
     };
     const onMouseUp = () => {
       draggingLeft.current = false;
-      draggingRight.current = false;
     };
 
     window.addEventListener('mousemove', onMouseMove);
@@ -90,60 +110,71 @@ export const App: React.FC = () => {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
-  }, [setBinderWidth, setLoreDrawerWidth]);
+  }, [setBinderWidth]);
 
   return (
-    <div
-      className="h-screen w-screen flex flex-col overflow-hidden"
-      style={{
-        backgroundColor: 'var(--bg-canvas)',
-        color: 'var(--ink-primary)',
-      }}
-    >
-      <TopBar />
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-bg text-text">
+      <TopBar
+        onOpenTypography={() => {
+          setActiveTab('write');
+          setTypographyOpen(true);
+        }}
+      />
 
-      <main className="flex-1 flex min-h-0 overflow-hidden relative">
-        {activeTab === 'write' && (
-          <>
-            {binderOpen && !focusMode && (
-              <>
-                <div style={{ width: `${binderWidth}px` }} className="h-full shrink-0">
-                  <ManuscriptBinder />
-                </div>
-                <div
-                  onMouseDown={() => {
-                    draggingLeft.current = true;
-                  }}
-                  className="w-1 h-full cursor-col-resize hover:bg-neutral-400/40 transition-colors shrink-0"
-                  title="Drag to resize binder"
-                />
-              </>
-            )}
+      {screen === 'library' ? (
+        <LibraryView />
+      ) : (
+        <main className="flex-1 flex min-h-0 overflow-hidden relative">
+          {activeTab === 'write' && (
+            <>
+              {binderOpen && !focusMode && (
+                <>
+                  <div
+                    style={{ width: `${binderWidth}px` }}
+                    className="h-full shrink-0 transition-all duration-ui"
+                  >
+                    <ManuscriptBinder />
+                  </div>
+                  <div
+                    onMouseDown={() => {
+                      draggingLeft.current = true;
+                    }}
+                    className="w-1 h-full cursor-col-resize hover:bg-border transition-colors duration-ui shrink-0"
+                    title="Resize chapters sidebar"
+                  />
+                </>
+              )}
 
-            <BookEditor />
+              <BookEditor
+                typographyOpen={typographyOpen}
+                setTypographyOpen={setTypographyOpen}
+              />
+            </>
+          )}
 
-            {loreDrawerOpen && !focusMode && (
-              <>
-                <div
-                  onMouseDown={() => {
-                    draggingRight.current = true;
-                  }}
-                  className="w-1 h-full cursor-col-resize hover:bg-neutral-400/40 transition-colors shrink-0"
-                  title="Drag to resize Lore drawer"
-                />
-                <div style={{ width: `${loreDrawerWidth}px` }} className="h-full shrink-0">
-                  <LoreDrawer />
-                </div>
-              </>
-            )}
-          </>
-        )}
+          {activeTab === 'timeline' && <TimelineView />}
+          {activeTab === 'graph' && <CharacterGraphView />}
 
-        {activeTab === 'timeline' && <TimelineView />}
-        {activeTab === 'graph' && <CharacterGraphView />}
-      </main>
+          {loreDrawerOpen && <LoreDrawer />}
+          <EntityDossierDrawer />
 
-      <EntityDossierDrawer />
+          {deletedStructureUndo && (
+            <div className="fixed bottom-5 right-5 z-50 flex items-center gap-3 px-4 py-2.5 rounded-surface border border-border bg-bg shadow-float text-sm">
+              <span className="text-text">
+                Removed “{deletedStructureUndo.label}”.
+              </span>
+              <button
+                type="button"
+                onClick={() => undoDeleteBinderNode()}
+                className="text-xs font-semibold text-accent hover:underline"
+              >
+                Undo
+              </button>
+            </div>
+          )}
+        </main>
+      )}
+
       <CommandPalette />
     </div>
   );

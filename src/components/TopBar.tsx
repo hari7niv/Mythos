@@ -1,263 +1,338 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
-  GitBranch,
+  ChevronLeft,
   Maximize2,
-  Minimize2,
   Minus,
-  Moon,
-  Network,
-  PanelRight,
+  MoreHorizontal,
   Search,
   Square,
-  Sun,
   X,
 } from 'lucide-react';
 import { useStudioStore } from '@/store/useStudioStore';
-import type { ViewTab } from '@/types/studio';
+import type { ThemeMode, ViewTab } from '@/types/studio';
 
-export const TopBar: React.FC = () => {
+interface TopBarProps {
+  onOpenTypography?: () => void;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({ onOpenTypography }) => {
   const {
+    screen,
+    returnToLibrary,
     activeTab,
     setActiveTab,
     theme,
-    toggleTheme,
+    setThemeMode,
+    editorMode,
+    setEditorMode,
     focusMode,
     toggleFocusMode,
+    binderOpen,
+    toggleBinder,
     loreDrawerOpen,
     toggleLoreDrawer,
     setCommandPaletteOpen,
     bookTitle,
-    activeSceneId,
-    scenes,
     scrubChapter,
     totalChapters,
     setScrubChapter,
-    lastSavedAt,
-    isSaving,
-    conflicts,
   } = useStudioStore();
 
   const [platform, setPlatform] = useState<string>('win32');
-  const [isMaximized, setIsMaximized] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     window.electronAPI?.window?.getPlatform().then(setPlatform).catch(() => {});
-    window.electronAPI?.window?.isMaximized().then(setIsMaximized).catch(() => {});
   }, []);
 
-  const activeScene = scenes[activeSceneId];
-  const unresolvedCount = conflicts.filter((c) => c.status === 'contradiction').length;
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [menuOpen]);
 
-  const breadcrumb = activeScene
-    ? activeScene.chapterNumber === 0
-      ? `Front Matter › ${activeScene.title}`
-      : activeScene.chapterNumber <= 9
-        ? `Part I › Chapter ${activeScene.chapterNumber}`
-        : activeScene.chapterNumber <= 15
-          ? `Part II › Chapter ${activeScene.chapterNumber}`
-          : `Back Matter › ${activeScene.title}`
-    : 'Manuscript';
-
-  const tabs: { id: ViewTab; label: string; icon: React.ReactNode; shortcut: string }[] = [
-    { id: 'write', label: 'Write', icon: <BookOpen className="w-3.5 h-3.5" />, shortcut: '1' },
-    { id: 'timeline', label: 'Timeline', icon: <GitBranch className="w-3.5 h-3.5" />, shortcut: '2' },
-    {
-      id: 'graph',
-      label: 'Relation Map',
-      icon: <Network className="w-3.5 h-3.5" />,
-      shortcut: '3',
-    },
+  const tabs: { id: ViewTab; label: string; shortcut: string }[] = [
+    { id: 'write', label: 'Write', shortcut: '1' },
+    { id: 'timeline', label: 'Timeline', shortcut: '2' },
+    { id: 'graph', label: 'Characters', shortcut: '3' },
   ];
 
-  const handleMaximize = async () => {
-    await window.electronAPI?.window?.maximize();
-    const max = await window.electronAPI?.window?.isMaximized();
-    if (typeof max === 'boolean') setIsMaximized(max);
+  const themeLabels: Record<ThemeMode, string> = {
+    paper: 'Light',
+    matte: 'Dark',
+    sepia: 'Sepia',
   };
 
   return (
-    <header
-      className="app-drag h-[40px] w-full flex items-center justify-between px-3 border-b shrink-0 transition-colors"
-      style={{
-        backgroundColor: 'var(--bg-sidebar)',
-        borderColor: 'var(--border-subtle)',
-      }}
-    >
-      {/* Left: Native Traffic Lights Spacer (macOS) + Book Title + Breadcrumb + Human-Written Pill */}
-      <div className="flex items-center gap-2.5 min-w-0">
+    <header className="app-drag h-11 w-full flex items-center justify-between px-4 border-b border-border bg-bg shrink-0 transition-colors duration-ui">
+      {/* Left: Back to Library + Book Title (or Mythos on Library screen) */}
+      <div className="flex items-center gap-2 min-w-0">
         {platform === 'darwin' && <div className="w-16 shrink-0" />}
-
-        <div className="app-no-drag flex items-center gap-2 min-w-0">
-          <span className="text-[12px] font-semibold tracking-tight truncate">
-            {bookTitle}
+        {screen === 'library' ? (
+          <span className="app-no-drag text-sm font-semibold text-text">
+            Mythos
           </span>
-          <span
-            className="text-[11px] truncate hidden md:inline"
-            style={{ color: 'var(--ink-muted)' }}
-          >
-            {breadcrumb}
-          </span>
-        </div>
-
-        <div
-          className="app-no-drag hidden lg:flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10.5px] font-medium tracking-tight shrink-0"
-          style={{
-            borderColor: 'var(--border-subtle)',
-            backgroundColor: 'var(--bg-canvas)',
-            color: 'var(--ink-muted)',
-          }}
-          title="Zero AI prose generation. All manuscript prose is 100% human-written."
-        >
-          <span className="w-1.5 h-1.5 rounded-full bg-canon-sage" />
-          <span>{isSaving ? 'Saving…' : lastSavedAt} · 100% Human-Written</span>
-        </div>
-
-        {unresolvedCount > 0 && (
-          <button
-            onClick={() => setActiveTab('write')}
-            className="app-no-drag hidden xl:flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border border-canon-crimson/30 text-canon-crimson bg-canon-crimson/5 hover:bg-canon-crimson/10 transition-colors"
-            title="Jump to unresolved continuity contradiction"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-canon-crimson" />
-            <span>{unresolvedCount} Conflict</span>
-          </button>
+        ) : (
+          <div className="app-no-drag flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => returnToLibrary()}
+              className="flex items-center gap-1 px-2 py-1 -ml-2 rounded-control text-xs text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui shrink-0"
+              title="Back to Library"
+            >
+              <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
+              <span>Library</span>
+            </button>
+            <span className="text-xs text-text-muted">/</span>
+            <span className="text-sm font-semibold text-text truncate">
+              {bookTitle}
+            </span>
+          </div>
         )}
       </div>
 
-      {/* Center: Segmented View Switcher (3 Tabs) */}
-      <nav
-        className="app-no-drag flex items-center p-0.5 rounded-md border"
-        style={{
-          backgroundColor: 'var(--bg-canvas)',
-          borderColor: 'var(--border-subtle)',
-        }}
-        aria-label="Workspace Views"
-      >
-        {tabs.map((tab) => {
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              title={`${tab.label} (Ctrl/Cmd + ${tab.shortcut})`}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] text-[12px] font-medium transition-all ${
-                active
-                  ? 'shadow-sm'
-                  : 'opacity-65 hover:opacity-100'
-              }`}
-              style={
-                active
-                  ? {
-                      backgroundColor: 'var(--bg-sidebar)',
-                      color: 'var(--ink-primary)',
-                    }
-                  : { color: 'var(--ink-muted)' }
-              }
-            >
-              {tab.icon}
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Right: Canon Timeline Scrubber + Lore AI Toggle + Focus Mode + Window Controls */}
-      <div className="app-no-drag flex items-center gap-2">
-        {/* Global Canon Timeline Scrubber */}
-        <div
-          className="hidden sm:flex items-center gap-2 px-2 py-0.5 rounded border text-[11px]"
-          style={{
-            borderColor: 'var(--border-subtle)',
-            backgroundColor: 'var(--bg-canvas)',
-          }}
-          title="Scrub temporal canon state across chapters"
+      {/* Center: View Switcher (only inside a book) */}
+      {screen === 'editor' ? (
+        <nav
+          className="app-no-drag flex items-center p-1 rounded-surface bg-surface"
+          aria-label="Primary views"
         >
-          <span className="font-mono text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-            Canon State: <strong style={{ color: 'var(--ink-primary)' }}>Ch. {scrubChapter}</strong>
-          </span>
-          <input
-            type="range"
-            min={1}
-            max={totalChapters}
-            value={scrubChapter}
-            onChange={(e) => setScrubChapter(Number(e.target.value))}
-            className="w-20 h-1 accent-neutral-700 dark:accent-neutral-300 cursor-pointer"
-            aria-label="Canon State Chapter Scrubber"
-          />
-        </div>
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                title={`${tab.label} (Ctrl/Cmd + ${tab.shortcut})`}
+                className={`px-3 py-1 rounded-control text-xs font-medium transition-colors duration-ui ${
+                  active
+                    ? 'bg-bg text-text shadow-sm'
+                    : 'text-text-muted hover:text-text'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+      ) : (
+        <div />
+      )}
 
-        <button
-          onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (Ctrl/Cmd + K)"
-          className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-          style={{ color: 'var(--ink-muted)' }}
-        >
-          <Search className="w-3.5 h-3.5" />
-        </button>
-
-        {activeTab === 'write' && (
+      {/* Right: Search + Single Workspace Menu + Minimal Window Controls */}
+      <div className="app-no-drag flex items-center gap-1">
+        {screen === 'editor' && (
           <button
-            onClick={toggleLoreDrawer}
-            title="Toggle Ask Lore AI Drawer (Ctrl/Cmd + I)"
-            className={`flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border transition-colors ${
-              loreDrawerOpen && !focusMode ? 'opacity-100' : 'opacity-65 hover:opacity-100'
-            }`}
-            style={{
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: loreDrawerOpen && !focusMode ? 'var(--bg-canvas)' : 'transparent',
-              color: 'var(--ink-primary)',
-            }}
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Search (Ctrl/Cmd + K)"
+            aria-label="Search"
+            className="p-2 rounded-control text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
           >
-            <PanelRight className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Ask Lore AI</span>
+            <Search className="w-4 h-4" strokeWidth={1.5} />
           </button>
         )}
 
-        <button
-          onClick={toggleFocusMode}
-          title="Distraction-Free Focus Mode (Ctrl/Cmd + \)"
-          className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-          style={{ color: focusMode ? 'var(--ink-primary)' : 'var(--ink-muted)' }}
-        >
-          {focusMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-        </button>
+        {/* Single Settings & Tools Menu */}
+        <div className="relative" ref={menuRef}>
+          <button
+            type="button"
+            onClick={() => setMenuOpen((o) => !o)}
+            title="Workspace menu"
+            aria-label="Workspace menu"
+            aria-expanded={menuOpen}
+            className={`p-2 rounded-control transition-colors duration-ui ${
+              menuOpen
+                ? 'bg-surface text-text'
+                : 'text-text-muted hover:text-text hover:bg-surface'
+            }`}
+          >
+            <MoreHorizontal className="w-4 h-4" strokeWidth={1.5} />
+          </button>
 
-        <button
-          onClick={toggleTheme}
-          title={`Switch to ${theme === 'paper' ? 'Matte Dark' : 'Archival Paper'} theme`}
-          className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-          style={{ color: 'var(--ink-muted)' }}
-        >
-          {theme === 'paper' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-        </button>
+          {menuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 mt-2 w-72 rounded-surface border border-border bg-bg shadow-float p-2 z-50 space-y-1 transition-all duration-ui"
+            >
+              {screen === 'editor' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleLoreDrawer();
+                      setMenuOpen(false);
+                    }}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                  >
+                    <span>Ask about your story</span>
+                    <span className="text-xs text-text-muted">
+                      {loreDrawerOpen ? 'Open' : 'Ctrl+I'}
+                    </span>
+                  </button>
 
-        {/* Windows / Linux Custom Frameless Window Controls */}
+                  {activeTab === 'write' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          toggleBinder();
+                          setMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                      >
+                        <span>Chapters sidebar</span>
+                        <span className="text-xs text-text-muted">
+                          {binderOpen && !focusMode ? 'Shown' : 'Hidden'}
+                        </span>
+                      </button>
+
+                      {onOpenTypography && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenTypography();
+                            setMenuOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                        >
+                          <span>Text & style</span>
+                          <span className="text-xs text-text-muted">Customize</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleFocusMode();
+                      setMenuOpen(false);
+                    }}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Maximize2 className="w-4 h-4 text-text-muted" strokeWidth={1.5} />
+                      <span>Focus mode</span>
+                    </span>
+                    <span className="text-xs text-text-muted">
+                      {focusMode ? 'On' : 'Ctrl+\\'}
+                    </span>
+                  </button>
+
+                  {activeTab === 'write' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditorMode(editorMode === 'draft' ? 'typeset' : 'draft')
+                      }
+                      className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                    >
+                      <span>Book preview</span>
+                      <span className="text-xs text-text-muted">
+                        {editorMode === 'typeset' ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="my-1 border-t border-border" />
+                </>
+              )}
+
+              {/* Theme selector */}
+              <div className="px-3 py-1.5 space-y-1.5">
+                <div className="text-xs text-text-muted">Appearance</div>
+                <div className="grid grid-cols-3 gap-1 p-0.5 rounded-surface bg-surface">
+                  {(['paper', 'sepia', 'matte'] as ThemeMode[]).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setThemeMode(mode)}
+                      className={`py-1 rounded-control text-xs font-medium transition-colors duration-ui ${
+                        theme === mode
+                          ? 'bg-bg text-text shadow-sm'
+                          : 'text-text-muted hover:text-text'
+                      }`}
+                    >
+                      {themeLabels[mode]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {screen === 'editor' && (
+                <>
+                  <div className="my-1 border-t border-border" />
+
+                  <div className="px-3 py-2 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-text-muted">Story so far</span>
+                      <span className="font-medium text-text tabular-nums">
+                        Chapter {scrubChapter} of {totalChapters}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={totalChapters}
+                      value={scrubChapter}
+                      onChange={(e) => setScrubChapter(Number(e.target.value))}
+                      className="w-full h-1.5 accent-accent cursor-pointer"
+                      aria-label="Story so far chapter slider"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="my-1 border-t border-border" />
+
+              <div className="px-3 py-1.5 text-xs text-text-muted">
+                Saved locally · 100% Human-Written
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Native-looking minimal Windows/Linux window controls */}
         {platform !== 'darwin' && (
-          <div className="flex items-center ml-1 pl-1.5 border-l" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center ml-2 pl-2 border-l border-border">
             <button
+              type="button"
               onClick={() => window.electronAPI?.window?.minimize()}
-              className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-              style={{ color: 'var(--ink-muted)' }}
-              aria-label="Minimize"
+              className="w-8 h-8 flex items-center justify-center rounded-control text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+              aria-label="Minimize window"
             >
-              <Minus className="w-3.5 h-3.5" />
+              <Minus className="w-4 h-4" strokeWidth={1.5} />
             </button>
             <button
-              onClick={handleMaximize}
-              className="p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-              style={{ color: 'var(--ink-muted)' }}
-              aria-label="Maximize"
+              type="button"
+              onClick={() => window.electronAPI?.window?.maximize()}
+              className="w-8 h-8 flex items-center justify-center rounded-control text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
+              aria-label="Maximize window"
             >
-              <Square className="w-3 h-3" />
+              <Square className="w-3.5 h-3.5" strokeWidth={1.5} />
             </button>
             <button
+              type="button"
               onClick={() => window.electronAPI?.window?.close()}
-              className="p-1.5 rounded hover:bg-canon-crimson hover:text-white transition-colors"
-              style={{ color: 'var(--ink-muted)' }}
-              aria-label="Close"
+              className="w-8 h-8 flex items-center justify-center rounded-control text-text-muted hover:bg-danger hover:text-bg transition-colors duration-ui"
+              aria-label="Close window"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" strokeWidth={1.5} />
             </button>
           </div>
         )}

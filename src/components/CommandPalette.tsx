@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FileText, Search, User } from 'lucide-react';
+import { AlertCircle, BookOpen, Search, SlidersHorizontal, User } from 'lucide-react';
 import { useStudioStore } from '@/store/useStudioStore';
+
+type GroupName = 'Continuity issues' | 'Chapters' | 'Characters' | 'Actions';
 
 interface PaletteItem {
   id: string;
-  group: 'Unresolved Contradictions' | 'Scenes & Chapters' | 'Character & Lore Dossiers';
+  group: GroupName;
   title: string;
   subtitle: string;
   action: () => void;
@@ -17,10 +19,15 @@ export const CommandPalette: React.FC = () => {
     scenes,
     entities,
     conflicts,
+    theme,
+    focusMode,
     selectScene,
     setActiveTab,
     jumpToCitation,
     openEntityDossier,
+    toggleTheme,
+    toggleFocusMode,
+    toggleLoreDrawer,
   } = useStudioStore();
 
   const [query, setQuery] = useState('');
@@ -43,9 +50,9 @@ export const CommandPalette: React.FC = () => {
       .forEach((c) => {
         list.push({
           id: `conf-${c.id}`,
-          group: 'Unresolved Contradictions',
-          title: `Conflict: ${c.entityName} (${c.attribute}) — Ch. ${c.chapterNumber}`,
-          subtitle: `Established "${c.establishedValue}" vs "${c.conflictingText}" at ¶${c.paragraphIndex}`,
+          group: 'Continuity issues',
+          title: `${c.entityName}: ${c.attribute} in Chapter ${c.chapterNumber}`,
+          subtitle: `${c.establishedValue} previously, written as "${c.conflictingText}"`,
           action: () => {
             jumpToCitation(c.sceneId, c.paragraphIndex);
             setCommandPaletteOpen(false);
@@ -58,9 +65,9 @@ export const CommandPalette: React.FC = () => {
       .forEach((s) => {
         list.push({
           id: `scene-${s.id}`,
-          group: 'Scenes & Chapters',
-          title: s.chapterNumber > 0 ? `Ch. ${s.chapterNumber}: ${s.title}` : s.title,
-          subtitle: `${s.dateline} · ${s.wordCount} words`,
+          group: 'Chapters',
+          title: s.chapterNumber > 0 ? `Chapter ${s.chapterNumber}: ${s.title}` : s.title,
+          subtitle: `${s.wordCount} words`,
           action: () => {
             selectScene(s.id);
             setActiveTab('write');
@@ -69,21 +76,56 @@ export const CommandPalette: React.FC = () => {
         });
       });
 
-    Object.values(entities).forEach((e) => {
-      list.push({
-        id: `ent-${e.id}`,
-        group: 'Character & Lore Dossiers',
-        title: e.name,
-        subtitle: `${e.category.toUpperCase()} · ${e.role}`,
+    Object.values(entities)
+      .filter((e) => e.category === 'character')
+      .forEach((e) => {
+        list.push({
+          id: `ent-${e.id}`,
+          group: 'Characters',
+          title: e.name,
+          subtitle: e.role,
+          action: () => {
+            openEntityDossier(e.id);
+            setCommandPaletteOpen(false);
+          },
+        });
+      });
+
+    list.push(
+      {
+        id: 'act-ask',
+        group: 'Actions',
+        title: 'Ask about your story',
+        subtitle: 'Open story search panel',
         action: () => {
-          openEntityDossier(e.id);
+          toggleLoreDrawer();
           setCommandPaletteOpen(false);
         },
-      });
-    });
+      },
+      {
+        id: 'act-theme',
+        group: 'Actions',
+        title: `Switch to ${theme === 'paper' ? 'Dark' : 'Light'} appearance`,
+        subtitle: 'Change editor theme',
+        action: () => {
+          toggleTheme();
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
+        id: 'act-focus',
+        group: 'Actions',
+        title: focusMode ? 'Exit focus mode' : 'Enter focus mode',
+        subtitle: 'Hide sidebars while writing',
+        action: () => {
+          toggleFocusMode();
+          setCommandPaletteOpen(false);
+        },
+      }
+    );
 
-    if (!query.trim()) return list;
-    const q = query.toLowerCase();
+    const q = query.trim().toLowerCase();
+    if (!q) return list;
     return list.filter(
       (i) =>
         i.title.toLowerCase().includes(q) ||
@@ -94,13 +136,33 @@ export const CommandPalette: React.FC = () => {
     conflicts,
     scenes,
     entities,
+    theme,
+    focusMode,
     query,
     jumpToCitation,
     selectScene,
     setActiveTab,
     openEntityDossier,
+    toggleLoreDrawer,
+    toggleTheme,
+    toggleFocusMode,
     setCommandPaletteOpen,
   ]);
+
+  const grouped = useMemo(() => {
+    const order: GroupName[] = [
+      'Continuity issues',
+      'Chapters',
+      'Characters',
+      'Actions',
+    ];
+    return order
+      .map((group) => ({
+        group,
+        items: items.filter((item) => item.group === group),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [items]);
 
   if (!commandPaletteOpen) return null;
 
@@ -119,25 +181,22 @@ export const CommandPalette: React.FC = () => {
     }
   };
 
+  let runningIndex = -1;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] bg-black/35"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] bg-text/20"
       onClick={() => setCommandPaletteOpen(false)}
     >
       <div
-        className="w-full max-w-xl rounded-md border shadow-2xl overflow-hidden"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-subtle)',
-        }}
+        role="dialog"
+        aria-label="Command palette"
+        className="w-[560px] max-w-[calc(100vw-2rem)] rounded-surface border border-border bg-bg shadow-float overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
-        <div
-          className="flex items-center gap-2.5 px-3.5 py-2.5 border-b"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--ink-muted)' }} />
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
+          <Search className="w-4 h-4 text-text-muted shrink-0" strokeWidth={1.5} />
           <input
             ref={inputRef}
             type="text"
@@ -146,58 +205,67 @@ export const CommandPalette: React.FC = () => {
               setQuery(e.target.value);
               setSelectedIndex(0);
             }}
-            placeholder="Jump to chapter, character dossier, or unresolved contradiction…"
-            className="w-full bg-transparent text-[13px] outline-none"
-            style={{ color: 'var(--ink-primary)' }}
+            placeholder="Jump to a chapter, character, or action…"
+            className="w-full bg-transparent text-sm text-text placeholder:text-text-muted outline-none"
           />
-          <kbd
-            className="px-1.5 py-0.5 text-[10px] font-mono rounded border"
-            style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
-          >
-            ESC
-          </kbd>
+          <span className="text-xs text-text-muted shrink-0">Esc</span>
         </div>
 
-        <div className="max-h-[360px] overflow-y-auto p-1.5">
-          {items.length === 0 ? (
-            <div className="py-8 text-center text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-              No matching chapters, dossiers, or contradictions.
+        <div className="max-h-[380px] overflow-y-auto p-2 space-y-3">
+          {grouped.length === 0 ? (
+            <div className="py-10 text-center space-y-2">
+              <p className="text-sm text-text-muted">No matching results.</p>
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="px-3 py-1 rounded-control bg-surface text-xs font-medium text-text hover:bg-border/60 transition-colors duration-ui"
+              >
+                Clear search
+              </button>
             </div>
           ) : (
-            items.map((item, idx) => {
-              const isSelected = idx === selectedIndex;
-              return (
-                <button
-                  key={item.id}
-                  onClick={item.action}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  className="w-full text-left flex items-center gap-3 px-3 py-2 rounded transition-colors"
-                  style={{
-                    backgroundColor: isSelected ? 'var(--bg-sidebar)' : 'transparent',
-                  }}
-                >
-                  {item.group === 'Unresolved Contradictions' ? (
-                    <AlertTriangle className="w-4 h-4 text-canon-crimson shrink-0" />
-                  ) : item.group === 'Scenes & Chapters' ? (
-                    <FileText className="w-4 h-4 shrink-0" style={{ color: 'var(--ink-muted)' }} />
-                  ) : (
-                    <User className="w-4 h-4 shrink-0" style={{ color: 'var(--ink-muted)' }} />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[12.5px] font-medium truncate">{item.title}</div>
-                    <div className="text-[11px] truncate" style={{ color: 'var(--ink-muted)' }}>
-                      {item.subtitle}
-                    </div>
-                  </div>
-                  <span
-                    className="text-[10px] font-mono uppercase shrink-0"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    {item.group.split(' ')[0]}
-                  </span>
-                </button>
-              );
-            })
+            grouped.map((section) => (
+              <div key={section.group} className="space-y-0.5">
+                <div className="px-3 py-1 text-xs font-medium text-text-muted">
+                  {section.group}
+                </div>
+                {section.items.map((item) => {
+                  runningIndex += 1;
+                  const currentIdx = runningIndex;
+                  const isSelected = currentIdx === selectedIndex;
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={item.action}
+                      onMouseEnter={() => setSelectedIndex(currentIdx)}
+                      className={`w-full text-left flex items-center gap-3 px-3 py-2 rounded-control transition-colors duration-ui ${
+                        isSelected ? 'bg-surface' : 'hover:bg-surface/60'
+                      }`}
+                    >
+                      {item.group === 'Continuity issues' ? (
+                        <AlertCircle className="w-4 h-4 text-danger shrink-0" strokeWidth={1.5} />
+                      ) : item.group === 'Chapters' ? (
+                        <BookOpen className="w-4 h-4 text-text-muted shrink-0" strokeWidth={1.5} />
+                      ) : item.group === 'Characters' ? (
+                        <User className="w-4 h-4 text-text-muted shrink-0" strokeWidth={1.5} />
+                      ) : (
+                        <SlidersHorizontal className="w-4 h-4 text-text-muted shrink-0" strokeWidth={1.5} />
+                      )}
+                      <div className="min-w-0 flex-1 flex items-baseline justify-between gap-3">
+                        <span className="text-sm font-medium text-text truncate">
+                          {item.title}
+                        </span>
+                        <span className="text-xs text-text-muted truncate tabular-nums shrink-0">
+                          {item.subtitle}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
       </div>

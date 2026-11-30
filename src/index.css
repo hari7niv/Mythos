@@ -3,21 +3,45 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #FAF9F6;
-  --bg-sidebar: #F2F0EA;
-  --bg-elevated: #FFFFFF;
-  --border-subtle: #E4E1D8;
-  --ink-primary: #1C1B18;
-  --ink-muted: #6E6B63;
+  --color-bg: 252 252 251;
+  --color-surface: 244 244 242;
+  --color-border: 226 226 223;
+  --color-text: 24 24 27;
+  --color-text-muted: 96 96 104;
+  --color-accent: 47 93 98;
+  --color-danger: 185 28 28;
+  --color-warning: 161 98 7;
+  --color-success: 21 128 61;
+
+  --editor-font-family: 'Newsreader', Georgia, serif;
+  --editor-font-size: 18px;
+  --editor-line-height: 1.7;
+  --editor-p-spacing: 1.15em;
+  --editor-text-align: left;
 }
 
 .dark {
-  --bg-canvas: #141416;
-  --bg-sidebar: #1C1C1F;
-  --bg-elevated: #232327;
-  --border-subtle: #2E2E33;
-  --ink-primary: #E6E4DD;
-  --ink-muted: #949188;
+  --color-bg: 17 17 19;
+  --color-surface: 25 25 28;
+  --color-border: 42 42 46;
+  --color-text: 237 237 239;
+  --color-text-muted: 156 156 164;
+  --color-accent: 114 176 183;
+  --color-danger: 248 113 113;
+  --color-warning: 251 191 36;
+  --color-success: 74 222 128;
+}
+
+.sepia {
+  --color-bg: 245 239 230;
+  --color-surface: 235 227 213;
+  --color-border: 214 203 187;
+  --color-text: 44 36 27;
+  --color-text-muted: 112 97 82;
+  --color-accent: 47 93 98;
+  --color-danger: 180 35 24;
+  --color-warning: 161 98 7;
+  --color-success: 21 128 61;
 }
 
 html,
@@ -27,9 +51,10 @@ body,
   width: 100%;
   margin: 0;
   padding: 0;
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
-  font-family: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: rgb(var(--color-bg));
+  color: rgb(var(--color-text));
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
 }
 
 /* Electron frameless titlebar drag regions */
@@ -41,7 +66,13 @@ body,
   -webkit-app-region: no-drag;
 }
 
-/* Subtle editorial scrollbars */
+/* Accessible focus ring */
+*:focus-visible {
+  outline: 2px solid rgb(var(--color-accent));
+  outline-offset: 2px;
+}
+
+/* Subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -52,55 +83,68 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(110, 107, 99, 0.25);
+  background: rgb(var(--color-text-muted) / 0.25);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(110, 107, 99, 0.45);
+  background: rgb(var(--color-text-muted) / 0.45);
 }
 
-/* TipTap / ProseMirror Book Typography */
+/* TipTap / ProseMirror Manuscript Typography */
 .book-editor .ProseMirror {
   outline: none;
-  font-family: 'Newsreader', 'Literata', 'Charter', Georgia, serif;
-  font-size: 17.5px;
-  line-height: 1.68;
-  color: var(--ink-primary);
+  font-family: var(--editor-font-family);
+  font-size: var(--editor-font-size);
+  line-height: var(--editor-line-height);
+  text-align: var(--editor-text-align);
+  color: rgb(var(--color-text));
+}
+
+.book-editor .ProseMirror:focus-visible {
+  outline: none;
 }
 
 .book-editor .ProseMirror p {
-  margin-bottom: 1.1em;
+  margin-bottom: var(--editor-p-spacing);
+}
+
+.book-editor.indent-first-line .ProseMirror p {
+  text-indent: 1.5em;
+}
+
+.book-editor.indent-first-line .ProseMirror p:first-of-type {
+  text-indent: 0;
 }
 
 .book-editor .ProseMirror h1 {
-  font-size: 1.9em;
+  font-size: 28px;
   font-weight: 600;
-  letter-spacing: -0.02em;
-  margin-bottom: 0.7em;
-  line-height: 1.2;
+  line-height: 1.25;
+  margin-bottom: 0.75em;
 }
 
 .book-editor .ProseMirror h2 {
-  font-size: 1.4em;
+  font-size: 20px;
   font-weight: 600;
-  margin-top: 1.4em;
+  line-height: 1.35;
+  margin-top: 1.5em;
   margin-bottom: 0.6em;
 }
 
 .book-editor .ProseMirror h3 {
-  font-size: 1.15em;
-  font-weight: 600;
-  margin-top: 1.2em;
+  font-size: 18px;
+  font-weight: 500;
+  margin-top: 1.25em;
   margin-bottom: 0.5em;
 }
 
 .book-editor .ProseMirror blockquote {
-  border-left: 2px solid var(--border-subtle);
-  padding-left: 1.1em;
-  margin: 1.2em 0;
+  border-left: 2px solid rgb(var(--color-border));
+  padding-left: 1.2em;
+  margin: 1.25em 0;
   font-style: italic;
-  color: var(--ink-muted);
+  color: rgb(var(--color-text-muted));
 }
 
 .book-editor .ProseMirror hr {
@@ -112,44 +156,56 @@ body,
 .book-editor .ProseMirror hr::after {
   content: '*   *   *';
   letter-spacing: 0.35em;
-  color: var(--ink-muted);
-  font-size: 0.9em;
+  color: rgb(var(--color-text-muted));
+  font-size: 16px;
 }
 
-/* Typeset Book Preview Mode */
+/* Optional book preview mode behind settings */
 .book-editor.typeset-mode .ProseMirror p {
   text-align: justify;
   text-indent: 1.5em;
-  margin-bottom: 0.25em;
+  margin-bottom: 0.3em;
 }
 
 .book-editor.typeset-mode .ProseMirror p:first-of-type {
   text-indent: 0;
 }
 
-.book-editor.typeset-mode .ProseMirror.drop-cap-active p:first-of-type::first-letter {
-  float: left;
-  font-size: 3.4em;
-  line-height: 0.85;
-  padding-right: 0.1em;
-  padding-top: 0.05em;
-  font-weight: 600;
+/* Inline Issue Underlines */
+.inline-issue-danger {
+  text-decoration: underline wavy rgb(var(--color-danger));
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+  background-color: rgb(var(--color-danger) / 0.08);
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.inline-issue-warning {
+  text-decoration: underline wavy rgb(var(--color-warning));
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+  background-color: rgb(var(--color-warning) / 0.08);
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0 2px;
 }
 
 /* Quiet @Entity Mention */
 .entity-mention {
   cursor: pointer;
   border-bottom: 1px dotted transparent;
-  transition: border-color 120ms ease;
+  transition: border-color 150ms ease-out;
 }
 
 .entity-mention:hover {
-  border-bottom-color: var(--ink-muted);
+  border-bottom-color: rgb(var(--color-text-muted));
 }
 
 @keyframes citationFlash {
   0% {
-    background-color: rgba(217, 119, 6, 0.22);
+    background-color: rgb(var(--color-accent) / 0.16);
   }
   100% {
     background-color: transparent;
@@ -157,6 +213,16 @@ body,
 }
 
 .citation-flash {
-  animation: citationFlash 1.8s ease-out;
-  border-radius: 3px;
+  animation: citationFlash 1.6s ease-out;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
