@@ -10,6 +10,7 @@ import { EntityDossierDrawer } from '@/components/EntityDossierDrawer';
 import { CommandPalette } from '@/components/CommandPalette';
 import { ModelsSettingsModal } from '@/components/ModelsSettingsModal';
 import { AttributeRegistryModal } from '@/components/AttributeRegistryModal';
+import { WritingSettingsModal } from '@/components/WritingSettingsModal';
 import { modelsBridge } from '@/services/modelsBridge';
 import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { useStudioStore } from '@/store/useStudioStore';
@@ -39,6 +40,7 @@ export const App: React.FC = () => {
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [attributesOpen, setAttributesOpen] = useState(false);
+  const [writingSettingsOpen, setWritingSettingsOpen] = useState(false);
   const [modelHealth, setModelHealth] = useState<ProviderHealth | null>(null);
 
   const refreshModelHealth = useCallback(() => {
@@ -140,6 +142,7 @@ export const App: React.FC = () => {
         }}
         onOpenModels={() => setModelsOpen(true)}
         onOpenAttributes={() => setAttributesOpen(true)}
+        onOpenWritingSettings={() => setWritingSettingsOpen(true)}
       />
 
       {screen === 'library' ? (
@@ -171,6 +174,7 @@ export const App: React.FC = () => {
                 setTypographyOpen={setTypographyOpen}
                 modelHealth={modelHealth}
                 onOpenModels={() => setModelsOpen(true)}
+                onOpenWritingSettings={() => setWritingSettingsOpen(true)}
               />
             </>
           )}
@@ -210,6 +214,10 @@ export const App: React.FC = () => {
       <AttributeRegistryModal
         open={attributesOpen}
         onClose={() => setAttributesOpen(false)}
+      />
+      <WritingSettingsModal
+        open={writingSettingsOpen}
+        onClose={() => setWritingSettingsOpen(false)}
       />
     </div>
   );

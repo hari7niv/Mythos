@@ -1,6 +1,7 @@
 import type {
   AnalyzeParagraphPayload,
   AnalyzeParagraphResult,
+  AskStoryStreamChunk,
   CanonConflict,
   EntityRecord,
   LoreCitation,
@@ -75,6 +76,13 @@ export const loreBridge = {
       }
     }
     return { spellingIssues: [], conflicts: [] };
+  },
+
+  onAskStoryStream(cb: (chunk: AskStoryStreamChunk) => void): () => void {
+    if (window.electronAPI?.ai?.onAskStoryStream) {
+      return window.electronAPI.ai.onAskStoryStream(cb);
+    }
+    return () => {};
   },
 
   async askLore(

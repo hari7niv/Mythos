@@ -8,8 +8,11 @@ const crypto_1 = __importDefault(require("crypto"));
 const fs_1 = __importDefault(require("fs"));
 const db_1 = require("../db");
 const classifySceneTime_1 = require("../pipeline/classifySceneTime");
+const embeddings_1 = require("../pipeline/embeddings");
 const extractParagraph_1 = require("../pipeline/extractParagraph");
+const summaries_1 = require("../pipeline/summaries");
 const verifyContradiction_1 = require("../pipeline/verifyContradiction");
+const checkParagraph_1 = require("../writing/checkParagraph");
 const defaultStubAnalyzer = ({ db, payload }) => {
     // Step 3 stub: verify paragraph still has matching text_hash, then mark analyzed_hash.
     // Real LLM extraction + deterministic verification arrives in Step 5.
@@ -25,9 +28,15 @@ class JobQueue {
     onSuggestedEntitiesChanged;
     onIssuesChanged;
     onProjectDelta;
+    onWritingIssuesChanged;
+    languageTool;
+    getSpellGrammarSettings;
     getExtractionProvider;
     getVerificationProvider;
+    getEmbeddingsProvider;
     getContradictionThreshold;
+    chapterIdleDelayMs;
+    chapterTimers = new Map();
     runningLoops = new Map();
     cancelledJobIds = new Set();
     disposed = false;
@@ -39,9 +48,14 @@ class JobQueue {
         this.onSuggestedEntitiesChanged = params.onSuggestedEntitiesChanged;
         this.onIssuesChanged = params.onIssuesChanged;
         this.onProjectDelta = params.onProjectDelta;
+        this.onWritingIssuesChanged = params.onWritingIssuesChanged;
+        this.languageTool = params.languageTool;
+        this.getSpellGrammarSettings = params.getSpellGrammarSettings;
         this.getExtractionProvider = params.getExtractionProvider;
         this.getVerificationProvider = params.getVerificationProvider;
+        this.getEmbeddingsProvider = params.getEmbeddingsProvider;
         this.getContradictionThreshold = params.getContradictionThreshold;
+        this.chapterIdleDelayMs = params.chapterIdleDelayMs ?? 30_000;
     }
     withDb(bookId, fn) {
         const db = (0, db_1.openBookDatabase)(this.repo.bookFilePath(bookId));
@@ -222,14 +236,22 @@ class JobQueue {
             return this.getStatusSnapshot(payload.bookId);
         }
         let changedOrRemoved = false;
+        let sceneChapterId = null;
         this.withDb(payload.bookId, (db) => {
             const tx = db.transaction(() => {
+                const scRow = db
+                    .prepare('SELECT chapter_id FROM scenes WHERE id = ?')
+                    .get(payload.sceneId);
+                sceneChapterId = scRow?.chapter_id ?? null;
                 const diff = (0, db_1.diffAndSyncSceneParagraphs)(db, payload.sceneId, payload.paragraphs);
                 changedOrRemoved = diff.changed.length > 0 || diff.removedIds.length > 0;
                 this.enqueueParagraphJobsTx(db, payload.sceneId, diff.changed, payload.activePid, diff.removedIds);
             });
             tx();
         });
+        if (changedOrRemoved && sceneChapterId && this.getExtractionProvider) {
+            this.scheduleChapterSummary(payload.bookId, sceneChapterId);
+        }
         if (changedOrRemoved && this.onIssuesChanged) {
             const issues = this.withDb(payload.bookId, (db) => (0, db_1.getIssuesFromDb)(db));
             this.onIssuesChanged({ bookId: payload.bookId, issues });
@@ -328,8 +350,61 @@ class JobQueue {
             await this.runningLoops.get(bookId);
         }
     }
+    scheduleChapterSummary(bookId, chapterId) {
+        if (this.disposed)
+            return;
+        const key = `${bookId}::${chapterId}`;
+        const prev = this.chapterTimers.get(key);
+        if (prev)
+            clearTimeout(prev);
+        const timer = setTimeout(() => {
+            this.chapterTimers.delete(key);
+            this.summarizeChapterById(bookId, chapterId).catch(() => { });
+        }, this.chapterIdleDelayMs);
+        this.chapterTimers.set(key, timer);
+    }
+    async flushChapterSummary(bookId, chapterNumber) {
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return;
+        const chRow = this.withDb(bookId, (db) => db
+            .prepare('SELECT id FROM chapters WHERE chapter_number = ? LIMIT 1')
+            .get(chapterNumber));
+        if (!chRow)
+            return;
+        const key = `${bookId}::${chRow.id}`;
+        const prev = this.chapterTimers.get(key);
+        if (prev) {
+            clearTimeout(prev);
+            this.chapterTimers.delete(key);
+        }
+        await this.summarizeChapterById(bookId, chRow.id);
+    }
+    async summarizeChapterById(bookId, chapterId) {
+        if (this.disposed)
+            return;
+        const extractionPair = this.getExtractionProvider?.() || null;
+        if (!extractionPair)
+            return;
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return;
+        await this.waitUntilIdle(bookId);
+        await this.withDbAsync(bookId, async (db) => {
+            await (0, summaries_1.generateChapterAndBookSummaries)({
+                db,
+                provider: extractionPair.provider,
+                model: extractionPair.model,
+                chapterId,
+            });
+        });
+    }
     dispose() {
         this.disposed = true;
+        for (const timer of this.chapterTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.chapterTimers.clear();
     }
     async processLoop(bookId) {
         while (!this.disposed) {
@@ -541,6 +616,57 @@ class JobQueue {
                         catch {
                             // Ignore secondary classification error
                         }
+                    }
+                }
+                // Run offline nspell spellcheck & optional local LanguageTool on paragraph completion
+                if (!this.cancelledJobIds.has(claimed.id)) {
+                    try {
+                        const paraTextRow = this.withDb(bookId, (db) => db
+                            .prepare(`SELECT text, text_hash AS textHash, idx FROM paragraphs WHERE id = ? AND text_hash = ?`)
+                            .get(claimed.payloadObj.paragraphId, claimed.payloadObj.textHash));
+                        if (paraTextRow) {
+                            const spellSettings = this.getSpellGrammarSettings?.() ??
+                                this.repo.getSettings().spellGrammar ?? {
+                                dictionaryLocale: 'en-US',
+                                languageToolEnabled: false,
+                                allowFragmentsInFiction: true,
+                            };
+                            const updatedIssues = await this.withDbAsync(bookId, (db) => (0, checkParagraph_1.checkAndPersistParagraphWritingIssues)({
+                                db,
+                                sceneId: claimed.payloadObj.sceneId,
+                                paragraphId: claimed.payloadObj.paragraphId,
+                                paragraphIndex: paraTextRow.idx,
+                                text: paraTextRow.text,
+                                sourceHash: paraTextRow.textHash,
+                                settings: spellSettings,
+                                languageTool: this.languageTool,
+                            }));
+                            this.onWritingIssuesChanged?.({
+                                bookId,
+                                sceneId: claimed.payloadObj.sceneId,
+                                issues: updatedIssues,
+                            });
+                        }
+                    }
+                    catch {
+                        // Spelling/grammar check is best-effort and never blocks analysis queue
+                    }
+                }
+                // Generate embedding in background ONLY for this changed paragraph
+                const embeddingsPair = this.getEmbeddingsProvider?.() || null;
+                if (embeddingsPair && !this.cancelledJobIds.has(claimed.id)) {
+                    try {
+                        await this.withDbAsync(bookId, async (db) => {
+                            await (0, embeddings_1.embedChangedParagraphs)({
+                                db,
+                                provider: embeddingsPair.provider,
+                                model: embeddingsPair.model,
+                                paragraphIds: [claimed.payloadObj.paragraphId],
+                            });
+                        });
+                    }
+                    catch {
+                        // Embedding generation is best-effort background work
                     }
                 }
                 this.withDb(bookId, (db) => {

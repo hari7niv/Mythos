@@ -33,6 +33,7 @@ export const EntityDossierDrawer: React.FC = () => {
     selectScene,
     setActiveTab,
     loreHistory,
+    streamingAskStory,
     askLore,
   } = useStudioStore();
 
@@ -588,9 +589,18 @@ export const EntityDossierDrawer: React.FC = () => {
 
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
             {isAsking && (
-              <p className="text-xs text-text-muted">
-                Checking {firstName}’s history…
-              </p>
+              <div className="space-y-1.5 pb-4 border-b border-border">
+                <p className="text-xs text-text-muted">
+                  Checking {firstName}’s history…
+                </p>
+                {streamingAskStory &&
+                  streamingAskStory.characterId === entity.id &&
+                  streamingAskStory.text && (
+                    <p className="text-sm text-text-muted leading-relaxed whitespace-pre-wrap">
+                      {streamingAskStory.text}
+                    </p>
+                  )}
+              </div>
             )}
 
             {charLoreEntries.length === 0 ? (

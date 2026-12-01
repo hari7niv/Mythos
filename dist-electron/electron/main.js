@@ -46,6 +46,12 @@ function getBackend() {
         client.onProjectDelta((delta) => {
             mainWindow?.webContents.send('project:delta', delta);
         });
+        client.onAskStoryStream((chunk) => {
+            mainWindow?.webContents.send('askStory:stream', chunk);
+        });
+        client.onWritingIssuesChanged((payload) => {
+            mainWindow?.webContents.send('writing:issuesChanged', payload);
+        });
         backendClient = client;
     }
     return backendClient;
@@ -196,6 +202,7 @@ function registerIpcHandlers() {
     electron_1.ipcMain.handle('timeline:updateEvent', (_event, bookId, eventId, patch) => backend.timelineUpdateEvent(bookId, eventId, patch));
     electron_1.ipcMain.handle('timeline:reorderEvents', (_event, bookId, draggedId, targetId, orderMode) => backend.timelineReorderEvents(bookId, draggedId, targetId, orderMode));
     electron_1.ipcMain.handle('graph:getDerived', (_event, bookId, upToStoryTime) => backend.graphGetDerived(bookId, upToStoryTime));
+    electron_1.ipcMain.handle('jobs:flushChapterSummary', (_event, bookId, chapterNumber) => backend.jobsFlushChapterSummary(bookId, chapterNumber));
     electron_1.ipcMain.handle('ai:analyzeParagraph', async (_event, payload) => {
         return {
             sceneId: payload?.sceneId,
@@ -203,9 +210,14 @@ function registerIpcHandlers() {
             conflicts: [],
         };
     });
-    electron_1.ipcMain.handle('ai:askLore', async () => {
-        return null;
-    });
+    electron_1.ipcMain.handle('ai:askLore', (_event, query, scope) => backend.aiAskLore(query, scope));
+    electron_1.ipcMain.handle('writing:getSceneIssues', (_event, bookId, sceneId) => backend.writingGetSceneIssues(bookId, sceneId));
+    electron_1.ipcMain.handle('writing:addToDictionary', (_event, bookId, word) => backend.writingAddToDictionary(bookId, word));
+    electron_1.ipcMain.handle('writing:ignoreIssue', (_event, bookId, sceneId, issueId, word, rule) => backend.writingIgnoreIssue(bookId, sceneId, issueId, word, rule));
+    electron_1.ipcMain.handle('writing:recheckScene', (_event, bookId, sceneId) => backend.writingRecheckScene(bookId, sceneId));
+    electron_1.ipcMain.handle('writing:getBookDictionary', (_event, bookId) => backend.writingGetBookDictionary(bookId));
+    electron_1.ipcMain.handle('writing:removeFromDictionary', (_event, bookId, word) => backend.writingRemoveFromDictionary(bookId, word));
+    electron_1.ipcMain.handle('writing:getLanguageToolStatus', () => backend.writingGetLanguageToolStatus());
 }
 electron_1.app.whenReady().then(() => {
     registerIpcHandlers();

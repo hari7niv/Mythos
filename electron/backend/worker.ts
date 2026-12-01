@@ -1,8 +1,10 @@
 import { parentPort, workerData } from 'worker_threads';
 import type {
+  AskStoryStreamChunk,
   AttributeRegistryConfig,
   CanonConflict,
   JobQueueSnapshot,
+  LoreQueryScope,
   ModelRole,
   OllamaPullProgress,
   ProjectDeltaPayload,
@@ -10,6 +12,8 @@ import type {
   RoleAssignment,
   SceneTimeMode,
   SceneTimeSuggestion,
+  SpellGrammarSettings,
+  SpellingIssue,
   StoryTimeAnchor,
   SuggestedEntity,
   SyncParagraphsPayload,
@@ -17,13 +21,22 @@ import type {
   TimelineOrderMode,
   UpsertFactInput,
 } from '../../src/types/studio';
-import { SqliteBookRepository } from './db';
+import { SqliteBookRepository, openBookDatabase } from './db';
+import { answerAskStory } from './pipeline/askStory';
 import {
   ModelsConfigStore,
   OllamaProvider,
   createProviderInstance,
 } from './providers';
 import { JobQueue } from './queue/jobQueue';
+import {
+  addWordToBookDictionary,
+  getSceneWritingIssuesFromDb,
+  listBookDictionary,
+  LocalLanguageToolManager,
+  recheckSceneWritingIssues,
+  removeWordFromBookDictionary,
+} from './writing';
 
 export type WorkerMethod =
   | 'listBooks'
@@ -73,7 +86,16 @@ export type WorkerMethod =
   | 'timelineAddManualEvent'
   | 'timelineUpdateEvent'
   | 'timelineReorderEvents'
-  | 'graphGetDerived';
+  | 'graphGetDerived'
+  | 'jobsFlushChapterSummary'
+  | 'aiAskLore'
+  | 'writingGetSceneIssues'
+  | 'writingAddToDictionary'
+  | 'writingIgnoreIssue'
+  | 'writingRecheckScene'
+  | 'writingGetBookDictionary'
+  | 'writingRemoveFromDictionary'
+  | 'writingGetLanguageToolStatus';
 
 export interface WorkerRequest {
   id: number;
@@ -119,6 +141,16 @@ export type WorkerEvent =
       type: 'event';
       channel: 'project:delta';
       payload: ProjectDeltaPayload;
+    }
+  | {
+      type: 'event';
+      channel: 'askStory:stream';
+      payload: AskStoryStreamChunk;
+    }
+  | {
+      type: 'event';
+      channel: 'writing:issuesChanged';
+      payload: { bookId: string; sceneId: string; issues: SpellingIssue[] };
     };
 
 const port = parentPort;
@@ -129,7 +161,28 @@ if (!port) {
 const userDataPath = (workerData as { userDataPath: string }).userDataPath;
 const repo = new SqliteBookRepository(userDataPath);
 const modelsStore = new ModelsConfigStore(userDataPath);
+const languageTool = new LocalLanguageToolManager({ userDataPath });
 let secretsMap: Record<string, string> = {};
+
+process.on('exit', () => {
+  void languageTool.stop();
+});
+
+function getRoleProvider(roleName: ModelRole) {
+  const cfg = modelsStore.readConfig();
+  const role = cfg.roles[roleName];
+  if (!role?.providerId) return null;
+  const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
+  if (!providerCfg || !providerCfg.enabled) return null;
+  return {
+    provider: createProviderInstance(
+      providerCfg,
+      secretsMap[providerCfg.id] || null,
+      cfg.localOnly
+    ),
+    model: role.model,
+  };
+}
 
 const jobQueue = new JobQueue({
   repo,
@@ -173,36 +226,24 @@ const jobQueue = new JobQueue({
     };
     port.postMessage(ev);
   },
-  getExtractionProvider: () => {
-    const cfg = modelsStore.readConfig();
-    const role = cfg.roles.extraction;
-    if (!role?.providerId) return null;
-    const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
-    if (!providerCfg || !providerCfg.enabled) return null;
-    return {
-      provider: createProviderInstance(
-        providerCfg,
-        secretsMap[providerCfg.id] || null,
-        cfg.localOnly
-      ),
-      model: role.model,
+  onWritingIssuesChanged: (payload) => {
+    const ev: WorkerEvent = {
+      type: 'event',
+      channel: 'writing:issuesChanged',
+      payload,
     };
+    port.postMessage(ev);
   },
-  getVerificationProvider: () => {
-    const cfg = modelsStore.readConfig();
-    const role = cfg.roles.verification;
-    if (!role?.providerId) return null;
-    const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
-    if (!providerCfg || !providerCfg.enabled) return null;
-    return {
-      provider: createProviderInstance(
-        providerCfg,
-        secretsMap[providerCfg.id] || null,
-        cfg.localOnly
-      ),
-      model: role.model,
-    };
-  },
+  languageTool,
+  getSpellGrammarSettings: () =>
+    repo.getSettings().spellGrammar ?? {
+      dictionaryLocale: 'en-US',
+      languageToolEnabled: false,
+      allowFragmentsInFiction: true,
+    },
+  getExtractionProvider: () => getRoleProvider('extraction'),
+  getVerificationProvider: () => getRoleProvider('verification'),
+  getEmbeddingsProvider: () => getRoleProvider('embeddings'),
   getContradictionThreshold: () => repo.getSettings().contradictionThreshold ?? 0.8,
 });
 
@@ -258,10 +299,14 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       return repo.seedSampleBook();
     case 'getSettings':
       return repo.getSettings();
-    case 'saveSettings':
-      return repo.saveSettings(
-        args[0] as Parameters<SqliteBookRepository['saveSettings']>[0]
-      );
+    case 'saveSettings': {
+      const next = args[0] as Parameters<SqliteBookRepository['saveSettings']>[0];
+      const res = repo.saveSettings(next);
+      if (next.spellGrammar) {
+        void languageTool.ensureStatus(next.spellGrammar).catch(() => {});
+      }
+      return res;
+    }
     case 'searchParagraphsFts':
       return repo.searchParagraphsFts(
         args[0] as string,
@@ -495,6 +540,177 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
         args[0] as string,
         args[1] as number
       );
+    case 'jobsFlushChapterSummary': {
+      await jobQueue.flushChapterSummary(args[0] as string, args[1] as number);
+      return { ok: true };
+    }
+    case 'aiAskLore': {
+      const query = args[0] as string;
+      const scope = (args[1] as LoreQueryScope) || { maxChapter: 999 };
+      const bookId = scope.bookId || repo.listBooks().lastOpenedBookId;
+      if (!bookId) return null;
+
+      const chatPair = getRoleProvider('askStory');
+      if (!chatPair) return null;
+
+      const embeddingsPair = getRoleProvider('embeddings');
+      const queryId = scope.queryId || `qa_${Date.now()}`;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        const entry = await answerAskStory({
+          db,
+          query,
+          scope,
+          chatProvider: chatPair.provider,
+          chatModel: chatPair.model,
+          embeddingsProvider: embeddingsPair?.provider ?? null,
+          embeddingsModel: embeddingsPair?.model,
+          onToken: (token) => {
+            const ev: WorkerEvent = {
+              type: 'event',
+              channel: 'askStory:stream',
+              payload: { bookId, queryId, token, done: false },
+            };
+            port?.postMessage(ev);
+          },
+        });
+        const doneEv: WorkerEvent = {
+          type: 'event',
+          channel: 'askStory:stream',
+          payload: { bookId, queryId, token: '', done: true, entry },
+        };
+        port?.postMessage(doneEv);
+        return entry;
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingGetSceneIssues': {
+      const bookId = args[0] as string;
+      const sceneId = args[1] as string;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        return getSceneWritingIssuesFromDb(db, sceneId);
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingAddToDictionary': {
+      const bookId = args[0] as string;
+      const word = args[1] as string;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        addWordToBookDictionary(db, word, 'custom');
+        const affectedScenes = db
+          .prepare(
+            `SELECT DISTINCT scene_id AS sceneId FROM paragraph_writing_issues WHERE LOWER(word) = LOWER(?)`
+          )
+          .all(word.trim()) as Array<{ sceneId: string }>;
+        db.prepare(
+          `DELETE FROM paragraph_writing_issues WHERE LOWER(word) = LOWER(?)`
+        ).run(word.trim());
+        for (const s of affectedScenes) {
+          const issues = getSceneWritingIssuesFromDb(db, s.sceneId);
+          db.prepare(`UPDATE scenes SET spelling_issues_json = ? WHERE id = ?`).run(
+            JSON.stringify(issues),
+            s.sceneId
+          );
+          port?.postMessage({
+            type: 'event',
+            channel: 'writing:issuesChanged',
+            payload: { bookId, sceneId: s.sceneId, issues },
+          } satisfies WorkerEvent);
+        }
+        return { ok: true };
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingIgnoreIssue': {
+      const bookId = args[0] as string;
+      const sceneId = args[1] as string;
+      const issueId = args[2] as string;
+      const word = args[3] as string;
+      const rule = args[4] as string | undefined;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        if (rule && issueId.startsWith('gr_')) {
+          addWordToBookDictionary(db, rule, 'ignored');
+        } else if (word) {
+          addWordToBookDictionary(db, word, 'ignored');
+        }
+        db.prepare(`DELETE FROM paragraph_writing_issues WHERE id = ?`).run(issueId);
+        const issues = getSceneWritingIssuesFromDb(db, sceneId);
+        db.prepare(`UPDATE scenes SET spelling_issues_json = ? WHERE id = ?`).run(
+          JSON.stringify(issues),
+          sceneId
+        );
+        port?.postMessage({
+          type: 'event',
+          channel: 'writing:issuesChanged',
+          payload: { bookId, sceneId, issues },
+        } satisfies WorkerEvent);
+        return { ok: true };
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingRecheckScene': {
+      const bookId = args[0] as string;
+      const sceneId = args[1] as string;
+      const spellSettings: SpellGrammarSettings =
+        repo.getSettings().spellGrammar ?? {
+          dictionaryLocale: 'en-US',
+          languageToolEnabled: false,
+          allowFragmentsInFiction: true,
+        };
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        const issues = await recheckSceneWritingIssues({
+          db,
+          sceneId,
+          settings: spellSettings,
+          languageTool,
+        });
+        port?.postMessage({
+          type: 'event',
+          channel: 'writing:issuesChanged',
+          payload: { bookId, sceneId, issues },
+        } satisfies WorkerEvent);
+        return issues;
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingGetBookDictionary': {
+      const bookId = args[0] as string;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        return listBookDictionary(db);
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingRemoveFromDictionary': {
+      const bookId = args[0] as string;
+      const word = args[1] as string;
+      const db = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        removeWordFromBookDictionary(db, word);
+        return { ok: true };
+      } finally {
+        db.close();
+      }
+    }
+    case 'writingGetLanguageToolStatus': {
+      const spellSettings: SpellGrammarSettings =
+        repo.getSettings().spellGrammar ?? {
+          dictionaryLocale: 'en-US',
+          languageToolEnabled: false,
+          allowFragmentsInFiction: true,
+        };
+      return languageTool.ensureStatus(spellSettings);
+    }
     default:
       throw new Error(`Unknown worker method: ${String(method)}`);
   }

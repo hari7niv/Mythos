@@ -1,6 +1,7 @@
 import path from 'path';
 import { Worker } from 'worker_threads';
 import type {
+  AskStoryStreamChunk,
   AttributeRegistryConfig,
   BookRecord,
   CanonConflict,
@@ -12,7 +13,10 @@ import type {
   ExportFormat,
   GlobalSettings,
   JobQueueSnapshot,
+  LanguageToolStatus,
   LibraryIndex,
+  LoreQAEntry,
+  LoreQueryScope,
   ModelInfo,
   ModelRole,
   ModelsSettingsState,
@@ -25,6 +29,7 @@ import type {
   SceneItem,
   SceneTimeMode,
   SceneTimeSuggestion,
+  SpellingIssue,
   StoryTimeAnchor,
   StoryTimeOrderItem,
   SuggestedEntity,
@@ -61,6 +66,12 @@ export class BackendClient {
   private projectDeltaListeners = new Set<
     (delta: ProjectDeltaPayload) => void
   >();
+  private askStoryStreamListeners = new Set<
+    (chunk: AskStoryStreamChunk) => void
+  >();
+  private writingIssuesListeners = new Set<
+    (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
+  >();
 
   constructor(userDataPath: string, workerScriptPath?: string) {
     const scriptPath = workerScriptPath || path.join(__dirname, 'worker.js');
@@ -82,6 +93,10 @@ export class BackendClient {
           this.issuesChangedListeners.forEach((cb) => cb(msg.payload));
         } else if (msg.channel === 'project:delta') {
           this.projectDeltaListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'askStory:stream') {
+          this.askStoryStreamListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'writing:issuesChanged') {
+          this.writingIssuesListeners.forEach((cb) => cb(msg.payload));
         }
         return;
       }
@@ -156,6 +171,22 @@ export class BackendClient {
     this.projectDeltaListeners.add(cb);
     return () => {
       this.projectDeltaListeners.delete(cb);
+    };
+  }
+
+  onAskStoryStream(cb: (chunk: AskStoryStreamChunk) => void): () => void {
+    this.askStoryStreamListeners.add(cb);
+    return () => {
+      this.askStoryStreamListeners.delete(cb);
+    };
+  }
+
+  onWritingIssuesChanged(
+    cb: (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
+  ): () => void {
+    this.writingIssuesListeners.add(cb);
+    return () => {
+      this.writingIssuesListeners.delete(cb);
     };
   }
 
@@ -501,6 +532,69 @@ export class BackendClient {
       bookId,
       upToStoryTime
     );
+  }
+
+  jobsFlushChapterSummary(
+    bookId: string,
+    chapterNumber: number
+  ): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>(
+      'jobsFlushChapterSummary',
+      bookId,
+      chapterNumber
+    );
+  }
+
+  aiAskLore(query: string, scope: LoreQueryScope): Promise<LoreQAEntry | null> {
+    return this.call<LoreQAEntry | null>('aiAskLore', query, scope);
+  }
+
+  writingGetSceneIssues(bookId: string, sceneId: string): Promise<SpellingIssue[]> {
+    return this.call<SpellingIssue[]>('writingGetSceneIssues', bookId, sceneId);
+  }
+
+  writingAddToDictionary(bookId: string, word: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('writingAddToDictionary', bookId, word);
+  }
+
+  writingIgnoreIssue(
+    bookId: string,
+    sceneId: string,
+    issueId: string,
+    word: string,
+    rule?: string
+  ): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>(
+      'writingIgnoreIssue',
+      bookId,
+      sceneId,
+      issueId,
+      word,
+      rule
+    );
+  }
+
+  writingRecheckScene(bookId: string, sceneId: string): Promise<SpellingIssue[]> {
+    return this.call<SpellingIssue[]>('writingRecheckScene', bookId, sceneId);
+  }
+
+  writingGetBookDictionary(
+    bookId: string
+  ): Promise<Array<{ word: string; kind: 'custom' | 'ignored'; createdAt: string }>> {
+    return this.call<
+      Array<{ word: string; kind: 'custom' | 'ignored'; createdAt: string }>
+    >('writingGetBookDictionary', bookId);
+  }
+
+  writingRemoveFromDictionary(
+    bookId: string,
+    word: string
+  ): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('writingRemoveFromDictionary', bookId, word);
+  }
+
+  writingGetLanguageToolStatus(): Promise<LanguageToolStatus> {
+    return this.call<LanguageToolStatus>('writingGetLanguageToolStatus');
   }
 
   async dispose(): Promise<void> {

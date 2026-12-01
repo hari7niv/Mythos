@@ -208,10 +208,32 @@ export interface TypographySettings {
   editorWidth: EditorWidthPreset;
 }
 
+export type SpellingLocale = 'en-US' | 'en-GB';
+
+export interface SpellGrammarSettings {
+  dictionaryLocale: SpellingLocale;
+  languageToolEnabled: boolean;
+  allowFragmentsInFiction: boolean;
+  languageToolJarPath?: string;
+}
+
+export interface LanguageToolStatus {
+  enabled: boolean;
+  state: 'disabled' | 'starting' | 'ready' | 'missing-java' | 'missing-jar' | 'error';
+  javaAvailable: boolean;
+  javaVersion?: string;
+  jarFound: boolean;
+  jarPath?: string;
+  port?: number;
+  message: string;
+  downloadHint?: string;
+}
+
 export interface GlobalSettings {
   theme: ThemeMode;
   typography: TypographySettings;
   contradictionThreshold?: number;
+  spellGrammar?: SpellGrammarSettings;
 }
 
 export type TimelineOrderMode = 'story' | 'reading';
@@ -324,9 +346,14 @@ export type ConflictSeverity = 'contradiction' | 'unverified' | 'resolved' | 'di
 export interface SpellingIssue {
   id: string;
   paragraphIndex: number;
+  paragraphId?: string;
   word: string;
   suggestion: string;
+  suggestions?: string[];
+  offset?: number;
+  length?: number;
   rule: string;
+  message?: string;
   type: 'spelling' | 'grammar';
 }
 
@@ -659,10 +686,27 @@ export interface AnalyzeParagraphResult {
 }
 
 export interface LoreQueryScope {
+  bookId?: string;
   maxChapter: number;
   activeSceneId?: string;
   castIds?: string[];
   characterId?: string;
+  queryId?: string;
+}
+
+export interface AskStoryStreamChunk {
+  bookId: string;
+  queryId: string;
+  token: string;
+  done: boolean;
+  entry?: LoreQAEntry;
+}
+
+export interface ChapterEndState {
+  who_is_alive: Array<{ entity: string; status: string }>;
+  locations: Array<{ entity: string; location: string }>;
+  secrets_known: Array<{ holder: string; secret: string }>;
+  open_threads: string[];
 }
 
 export interface ElectronAPI {
@@ -708,6 +752,7 @@ export interface ElectronAPI {
     syncParagraphs: (payload: SyncParagraphsPayload) => Promise<JobQueueSnapshot>;
     rescanChapter: (bookId: string, chapterNumber: number) => Promise<JobQueueSnapshot>;
     rescanBook: (bookId: string) => Promise<JobQueueSnapshot>;
+    flushChapterSummary: (bookId: string, chapterNumber: number) => Promise<{ ok: boolean }>;
     getStatus: (bookId: string) => Promise<JobQueueSnapshot>;
     onStatusChanged: (cb: (snapshot: JobQueueSnapshot) => void) => () => void;
   };
@@ -821,9 +866,33 @@ export interface ElectronAPI {
   delta: {
     onProjectDelta: (cb: (delta: ProjectDeltaPayload) => void) => () => void;
   };
+  writing: {
+    getSceneIssues: (bookId: string, sceneId: string) => Promise<SpellingIssue[]>;
+    addToDictionary: (
+      bookId: string,
+      word: string
+    ) => Promise<{ ok: boolean }>;
+    ignoreIssue: (
+      bookId: string,
+      sceneId: string,
+      issueId: string,
+      word: string,
+      rule?: string
+    ) => Promise<{ ok: boolean }>;
+    recheckScene: (bookId: string, sceneId: string) => Promise<SpellingIssue[]>;
+    getBookDictionary: (
+      bookId: string
+    ) => Promise<Array<{ word: string; kind: 'custom' | 'ignored'; createdAt: string }>>;
+    removeFromDictionary: (bookId: string, word: string) => Promise<{ ok: boolean }>;
+    getLanguageToolStatus: () => Promise<LanguageToolStatus>;
+    onIssuesChanged: (
+      cb: (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
+    ) => () => void;
+  };
   ai: {
     analyzeParagraph: (payload: AnalyzeParagraphPayload) => Promise<AnalyzeParagraphResult>;
-    askLore: (query: string, scope: LoreQueryScope) => Promise<LoreQAEntry>;
+    askLore: (query: string, scope: LoreQueryScope) => Promise<LoreQAEntry | null>;
+    onAskStoryStream: (cb: (chunk: AskStoryStreamChunk) => void) => () => void;
   };
 }
 

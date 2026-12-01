@@ -2,8 +2,10 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const worker_threads_1 = require("worker_threads");
 const db_1 = require("./db");
+const askStory_1 = require("./pipeline/askStory");
 const providers_1 = require("./providers");
 const jobQueue_1 = require("./queue/jobQueue");
+const writing_1 = require("./writing");
 const port = worker_threads_1.parentPort;
 if (!port) {
     throw new Error('Backend worker must be started inside a worker thread.');
@@ -11,7 +13,24 @@ if (!port) {
 const userDataPath = worker_threads_1.workerData.userDataPath;
 const repo = new db_1.SqliteBookRepository(userDataPath);
 const modelsStore = new providers_1.ModelsConfigStore(userDataPath);
+const languageTool = new writing_1.LocalLanguageToolManager({ userDataPath });
 let secretsMap = {};
+process.on('exit', () => {
+    void languageTool.stop();
+});
+function getRoleProvider(roleName) {
+    const cfg = modelsStore.readConfig();
+    const role = cfg.roles[roleName];
+    if (!role?.providerId)
+        return null;
+    const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
+    if (!providerCfg || !providerCfg.enabled)
+        return null;
+    return {
+        provider: (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly),
+        model: role.model,
+    };
+}
 const jobQueue = new jobQueue_1.JobQueue({
     repo,
     onStatusChanged: (snapshot) => {
@@ -54,32 +73,23 @@ const jobQueue = new jobQueue_1.JobQueue({
         };
         port.postMessage(ev);
     },
-    getExtractionProvider: () => {
-        const cfg = modelsStore.readConfig();
-        const role = cfg.roles.extraction;
-        if (!role?.providerId)
-            return null;
-        const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
-        if (!providerCfg || !providerCfg.enabled)
-            return null;
-        return {
-            provider: (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly),
-            model: role.model,
+    onWritingIssuesChanged: (payload) => {
+        const ev = {
+            type: 'event',
+            channel: 'writing:issuesChanged',
+            payload,
         };
+        port.postMessage(ev);
     },
-    getVerificationProvider: () => {
-        const cfg = modelsStore.readConfig();
-        const role = cfg.roles.verification;
-        if (!role?.providerId)
-            return null;
-        const providerCfg = cfg.providers.find((p) => p.id === role.providerId);
-        if (!providerCfg || !providerCfg.enabled)
-            return null;
-        return {
-            provider: (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly),
-            model: role.model,
-        };
+    languageTool,
+    getSpellGrammarSettings: () => repo.getSettings().spellGrammar ?? {
+        dictionaryLocale: 'en-US',
+        languageToolEnabled: false,
+        allowFragmentsInFiction: true,
     },
+    getExtractionProvider: () => getRoleProvider('extraction'),
+    getVerificationProvider: () => getRoleProvider('verification'),
+    getEmbeddingsProvider: () => getRoleProvider('embeddings'),
     getContradictionThreshold: () => repo.getSettings().contradictionThreshold ?? 0.8,
 });
 function buildProvider(providerId) {
@@ -119,8 +129,14 @@ async function dispatch(method, args) {
             return repo.seedSampleBook();
         case 'getSettings':
             return repo.getSettings();
-        case 'saveSettings':
-            return repo.saveSettings(args[0]);
+        case 'saveSettings': {
+            const next = args[0];
+            const res = repo.saveSettings(next);
+            if (next.spellGrammar) {
+                void languageTool.ensureStatus(next.spellGrammar).catch(() => { });
+            }
+            return res;
+        }
         case 'searchParagraphsFts':
             return repo.searchParagraphsFts(args[0], args[1], args[2]);
         // Model Providers & Roles (secrets kept strictly in worker/main memory)
@@ -294,6 +310,173 @@ async function dispatch(method, args) {
             return repo.reorderTimelineEvents(args[0], args[1], args[2], args[3]);
         case 'graphGetDerived':
             return repo.getDerivedRelationshipGraph(args[0], args[1]);
+        case 'jobsFlushChapterSummary': {
+            await jobQueue.flushChapterSummary(args[0], args[1]);
+            return { ok: true };
+        }
+        case 'aiAskLore': {
+            const query = args[0];
+            const scope = args[1] || { maxChapter: 999 };
+            const bookId = scope.bookId || repo.listBooks().lastOpenedBookId;
+            if (!bookId)
+                return null;
+            const chatPair = getRoleProvider('askStory');
+            if (!chatPair)
+                return null;
+            const embeddingsPair = getRoleProvider('embeddings');
+            const queryId = scope.queryId || `qa_${Date.now()}`;
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                const entry = await (0, askStory_1.answerAskStory)({
+                    db,
+                    query,
+                    scope,
+                    chatProvider: chatPair.provider,
+                    chatModel: chatPair.model,
+                    embeddingsProvider: embeddingsPair?.provider ?? null,
+                    embeddingsModel: embeddingsPair?.model,
+                    onToken: (token) => {
+                        const ev = {
+                            type: 'event',
+                            channel: 'askStory:stream',
+                            payload: { bookId, queryId, token, done: false },
+                        };
+                        port?.postMessage(ev);
+                    },
+                });
+                const doneEv = {
+                    type: 'event',
+                    channel: 'askStory:stream',
+                    payload: { bookId, queryId, token: '', done: true, entry },
+                };
+                port?.postMessage(doneEv);
+                return entry;
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingGetSceneIssues': {
+            const bookId = args[0];
+            const sceneId = args[1];
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                return (0, writing_1.getSceneWritingIssuesFromDb)(db, sceneId);
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingAddToDictionary': {
+            const bookId = args[0];
+            const word = args[1];
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                (0, writing_1.addWordToBookDictionary)(db, word, 'custom');
+                const affectedScenes = db
+                    .prepare(`SELECT DISTINCT scene_id AS sceneId FROM paragraph_writing_issues WHERE LOWER(word) = LOWER(?)`)
+                    .all(word.trim());
+                db.prepare(`DELETE FROM paragraph_writing_issues WHERE LOWER(word) = LOWER(?)`).run(word.trim());
+                for (const s of affectedScenes) {
+                    const issues = (0, writing_1.getSceneWritingIssuesFromDb)(db, s.sceneId);
+                    db.prepare(`UPDATE scenes SET spelling_issues_json = ? WHERE id = ?`).run(JSON.stringify(issues), s.sceneId);
+                    port?.postMessage({
+                        type: 'event',
+                        channel: 'writing:issuesChanged',
+                        payload: { bookId, sceneId: s.sceneId, issues },
+                    });
+                }
+                return { ok: true };
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingIgnoreIssue': {
+            const bookId = args[0];
+            const sceneId = args[1];
+            const issueId = args[2];
+            const word = args[3];
+            const rule = args[4];
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                if (rule && issueId.startsWith('gr_')) {
+                    (0, writing_1.addWordToBookDictionary)(db, rule, 'ignored');
+                }
+                else if (word) {
+                    (0, writing_1.addWordToBookDictionary)(db, word, 'ignored');
+                }
+                db.prepare(`DELETE FROM paragraph_writing_issues WHERE id = ?`).run(issueId);
+                const issues = (0, writing_1.getSceneWritingIssuesFromDb)(db, sceneId);
+                db.prepare(`UPDATE scenes SET spelling_issues_json = ? WHERE id = ?`).run(JSON.stringify(issues), sceneId);
+                port?.postMessage({
+                    type: 'event',
+                    channel: 'writing:issuesChanged',
+                    payload: { bookId, sceneId, issues },
+                });
+                return { ok: true };
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingRecheckScene': {
+            const bookId = args[0];
+            const sceneId = args[1];
+            const spellSettings = repo.getSettings().spellGrammar ?? {
+                dictionaryLocale: 'en-US',
+                languageToolEnabled: false,
+                allowFragmentsInFiction: true,
+            };
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                const issues = await (0, writing_1.recheckSceneWritingIssues)({
+                    db,
+                    sceneId,
+                    settings: spellSettings,
+                    languageTool,
+                });
+                port?.postMessage({
+                    type: 'event',
+                    channel: 'writing:issuesChanged',
+                    payload: { bookId, sceneId, issues },
+                });
+                return issues;
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingGetBookDictionary': {
+            const bookId = args[0];
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                return (0, writing_1.listBookDictionary)(db);
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingRemoveFromDictionary': {
+            const bookId = args[0];
+            const word = args[1];
+            const db = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                (0, writing_1.removeWordFromBookDictionary)(db, word);
+                return { ok: true };
+            }
+            finally {
+                db.close();
+            }
+        }
+        case 'writingGetLanguageToolStatus': {
+            const spellSettings = repo.getSettings().spellGrammar ?? {
+                dictionaryLocale: 'en-US',
+                languageToolEnabled: false,
+                allowFragmentsInFiction: true,
+            };
+            return languageTool.ensureStatus(spellSettings);
+        }
         default:
             throw new Error(`Unknown worker method: ${String(method)}`);
     }

@@ -21,6 +21,11 @@ const COVER_VARIANTS = ['slate', 'stone', 'sage', 'ink', 'umber'];
 const DEFAULT_GLOBAL_SETTINGS = {
     theme: 'paper',
     contradictionThreshold: 0.8,
+    spellGrammar: {
+        dictionaryLocale: 'en-US',
+        languageToolEnabled: false,
+        allowFragmentsInFiction: true,
+    },
     typography: {
         fontFamily: 'newsreader',
         fontSize: 18,
@@ -1300,6 +1305,14 @@ class SqliteBookRepository {
                 contradictionThreshold: typeof parsed.contradictionThreshold === 'number'
                     ? parsed.contradictionThreshold
                     : DEFAULT_GLOBAL_SETTINGS.contradictionThreshold,
+                spellGrammar: {
+                    dictionaryLocale: parsed.spellGrammar?.dictionaryLocale === 'en-GB' ? 'en-GB' : 'en-US',
+                    languageToolEnabled: Boolean(parsed.spellGrammar?.languageToolEnabled),
+                    allowFragmentsInFiction: parsed.spellGrammar?.allowFragmentsInFiction !== undefined
+                        ? Boolean(parsed.spellGrammar.allowFragmentsInFiction)
+                        : true,
+                    languageToolJarPath: parsed.spellGrammar?.languageToolJarPath,
+                },
                 typography: {
                     ...DEFAULT_GLOBAL_SETTINGS.typography,
                     ...(parsed.typography || {}),

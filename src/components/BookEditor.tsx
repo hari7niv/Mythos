@@ -29,6 +29,7 @@ import { entitiesBridge } from '@/services/entitiesBridge';
 import { jobsBridge } from '@/services/jobsBridge';
 import { loreBridge } from '@/services/loreBridge';
 import { defaultStoryTime, storyTimeBridge } from '@/services/storyTimeBridge';
+import { writingBridge } from '@/services/writingBridge';
 import { useStudioStore } from '@/store/useStudioStore';
 import type {
   CanonConflict,
@@ -48,6 +49,7 @@ interface BookEditorProps {
   setTypographyOpen?: (open: boolean) => void;
   modelHealth?: ProviderHealth | null;
   onOpenModels?: () => void;
+  onOpenWritingSettings?: () => void;
 }
 
 interface IssueSnapshot {
@@ -56,7 +58,7 @@ interface IssueSnapshot {
 }
 
 interface ActiveIssuePopover {
-  kind: 'conflict' | 'spelling';
+  kind: 'conflict' | 'spelling' | 'grammar';
   id: string;
   from: number;
   to: number;
@@ -86,7 +88,8 @@ const inlineIssuesKey = new PluginKey('inlineIssues');
 function findTermPositionsInBlock(
   blockNode: any,
   blockStartPos: number,
-  term: string
+  term: string,
+  wholeWord = false
 ): Array<{ from: number; to: number }> {
   if (!term) return [];
   const lowerTerm = term.toLowerCase();
@@ -105,11 +108,22 @@ function findTermPositionsInBlock(
   const results: Array<{ from: number; to: number }> = [];
   let searchFrom = 0;
 
+  const isWordChar = (ch: string | undefined) =>
+    Boolean(ch && /[A-Za-z0-9À-ÖØ-öø-ÿ'’_-]/.test(ch));
+
   while (searchFrom < lowerFull.length) {
     const idx = lowerFull.indexOf(lowerTerm, searchFrom);
     if (idx === -1) break;
 
     const matchEnd = idx + lowerTerm.length;
+    if (
+      wholeWord &&
+      (isWordChar(lowerFull[idx - 1]) || isWordChar(lowerFull[matchEnd]))
+    ) {
+      searchFrom = idx + 1;
+      continue;
+    }
+
     let docFrom = -1;
     let docTo = -1;
     let cursor = 0;
@@ -136,9 +150,11 @@ function findTermPositionsInBlock(
 
 function buildIssueDecorations(doc: any, snapshot: IssueSnapshot): DecorationSet {
   const decorations: Decoration[] = [];
+  let blockParagraphIdx = 0;
 
   doc.descendants((node: any, pos: number) => {
     if (!node.isTextblock) return true;
+    blockParagraphIdx += 1;
 
     for (const conflict of snapshot.conflicts) {
       if (conflict.status !== 'contradiction') continue;
@@ -157,12 +173,23 @@ function buildIssueDecorations(doc: any, snapshot: IssueSnapshot): DecorationSet
     }
 
     for (const issue of snapshot.spellingIssues) {
-      const matches = findTermPositionsInBlock(node, pos, issue.word);
+      if (issue.paragraphIndex > 0 && issue.paragraphIndex !== blockParagraphIdx) {
+        continue;
+      }
+      const matches = findTermPositionsInBlock(
+        node,
+        pos,
+        issue.word,
+        issue.type === 'spelling'
+      );
       for (const m of matches) {
         decorations.push(
           Decoration.inline(m.from, m.to, {
-            class: 'inline-issue-warning',
-            'data-issue-kind': 'spelling',
+            class:
+              issue.type === 'grammar'
+                ? 'inline-issue-grammar'
+                : 'inline-issue-warning',
+            'data-issue-kind': issue.type,
             'data-issue-id': issue.id,
             'data-from': String(m.from),
             'data-to': String(m.to),
@@ -182,6 +209,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   setTypographyOpen: setControlledTypoOpen,
   modelHealth,
   onOpenModels,
+  onOpenWritingSettings,
 }) => {
   const {
     currentBookId,
@@ -197,7 +225,9 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     selectScene,
     placeSceneTime,
     updateSceneContent,
-    fixSpellingIssue,
+    setSceneWritingIssues,
+    addWordToDictionary,
+    ignoreWritingIssue,
     setConflicts,
     resolveConflictUpdateCanon,
     resolveConflictFixText,
@@ -487,16 +517,34 @@ export const BookEditor: React.FC<BookEditorProps> = ({
         setConflicts(payload.bookId, payload.issues);
       }
     });
+    const unsubWriting = writingBridge.onIssuesChanged((payload) => {
+      if (payload.bookId === currentBookId) {
+        setSceneWritingIssues(payload.bookId, payload.sceneId, payload.issues);
+      }
+    });
     return () => {
       unsubJobs();
       unsubTime();
       unsubSuggested();
       unsubIssues();
+      unsubWriting();
       if (idleSyncTimerRef.current !== null) {
         window.clearTimeout(idleSyncTimerRef.current);
       }
     };
-  }, [currentBookId, setConflicts]);
+  }, [currentBookId, setConflicts, setSceneWritingIssues]);
+
+  useEffect(() => {
+    if (!currentBookId || !activeSceneId) return;
+    writingBridge
+      .getSceneIssues(currentBookId, activeSceneId)
+      .then((list) => {
+        if (list.length > 0) {
+          setSceneWritingIssues(currentBookId, activeSceneId, list);
+        }
+      })
+      .catch(() => {});
+  }, [currentBookId, activeSceneId, setSceneWritingIssues]);
 
   useEffect(() => {
     if (!whenMenuOpen) return;
@@ -556,7 +604,10 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
     const issueEl = target.closest('[data-issue-id]') as HTMLElement | null;
     if (issueEl && editorWrapperRef.current) {
-      const kind = issueEl.getAttribute('data-issue-kind') as 'conflict' | 'spelling';
+      const kind = issueEl.getAttribute('data-issue-kind') as
+        | 'conflict'
+        | 'spelling'
+        | 'grammar';
       const id = issueEl.getAttribute('data-issue-id') || '';
       const from = Number(issueEl.getAttribute('data-from') || '0');
       const to = Number(issueEl.getAttribute('data-to') || '0');
@@ -638,9 +689,43 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       ? activeConflicts.find((c) => c.id === issuePopover.id)
       : undefined;
   const activeSpelling =
-    issuePopover?.kind === 'spelling'
+    issuePopover &&
+    (issuePopover.kind === 'spelling' || issuePopover.kind === 'grammar')
       ? activeSpellingIssues.find((s) => s.id === issuePopover.id)
       : undefined;
+
+  const spellingCount = activeSpellingIssues.filter(
+    (i) => i.type === 'spelling'
+  ).length;
+  const grammarCount = activeSpellingIssues.filter(
+    (i) => i.type === 'grammar'
+  ).length;
+
+  const applyWritingSuggestion = (replacement: string) => {
+    if (!activeSpelling || !issuePopover || !editor || !scene) return;
+    editor
+      .chain()
+      .focus()
+      .insertContentAt(
+        { from: issuePopover.from, to: issuePopover.to },
+        replacement
+      )
+      .run();
+    if (currentBookId) {
+      setSceneWritingIssues(
+        currentBookId,
+        scene.id,
+        scene.spellingIssues.filter((i) => i.id !== activeSpelling.id)
+      );
+    }
+    setIssuePopover(null);
+    window.setTimeout(() => {
+      if (editorRef.current) {
+        dirtyForSyncRef.current = true;
+        flushParagraphSync(editorRef.current, true);
+      }
+    }, 30);
+  };
 
   const computeSuggestionReplacement = (c: CanonConflict): string => {
     if (c.suggestedFix && c.suggestedFix.trim()) {
@@ -1202,30 +1287,95 @@ export const BookEditor: React.FC<BookEditorProps> = ({
               {activeSpelling && (
                 <>
                   <div className="space-y-1">
-                    <div className="text-xs font-medium text-warning">
-                      Spelling & grammar
+                    <div
+                      className={`text-xs font-medium ${
+                        activeSpelling.type === 'grammar'
+                          ? 'text-accent'
+                          : 'text-warning'
+                      }`}
+                    >
+                      {activeSpelling.type === 'grammar' ? 'Grammar' : 'Spelling'}
                     </div>
                     <p className="text-sm text-text">
-                      Replace <span className="line-through text-text-muted">{activeSpelling.word}</span> with{' '}
-                      <strong className="font-semibold">{activeSpelling.suggestion}</strong>
+                      {activeSpelling.suggestion ? (
+                        <>
+                          Replace{' '}
+                          <span className="line-through text-text-muted">
+                            {activeSpelling.word}
+                          </span>{' '}
+                          with{' '}
+                          <strong className="font-semibold">
+                            {activeSpelling.suggestion}
+                          </strong>
+                        </>
+                      ) : (
+                        <span>
+                          Check <strong className="font-semibold">{activeSpelling.word}</strong>
+                        </span>
+                      )}
                     </p>
-                    <p className="text-xs text-text-muted">{activeSpelling.rule}</p>
+                    <p className="text-xs text-text-muted">
+                      {activeSpelling.message || activeSpelling.rule}
+                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
+
+                  {activeSpelling.suggestions &&
+                    activeSpelling.suggestions.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeSpelling.suggestions.map((sug) => (
+                          <button
+                            key={sug}
+                            type="button"
+                            onClick={() => applyWritingSuggestion(sug)}
+                            className="px-2 py-1 rounded-control border border-border bg-surface text-xs text-text hover:bg-border/60 transition-colors duration-ui"
+                          >
+                            {sug}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeSpelling.suggestion && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyWritingSuggestion(activeSpelling.suggestion)
+                        }
+                        className="px-3 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 transition-opacity duration-ui"
+                      >
+                        Accept
+                      </button>
+                    )}
+                    {activeSpelling.type === 'spelling' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void addWordToDictionary(
+                            scene.id,
+                            activeSpelling.id,
+                            activeSpelling.word
+                          );
+                          setIssuePopover(null);
+                        }}
+                        className="px-3 py-1.5 rounded-control border border-border text-xs font-medium text-text hover:bg-surface transition-colors duration-ui"
+                      >
+                        Add to dictionary
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
-                        fixSpellingIssue(scene.id, activeSpelling.id);
-                        setIssuePopover(null);
-                      }}
-                      className="px-3 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90 transition-opacity duration-ui"
-                    >
-                      Accept
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIgnoredIds((prev) => ({ ...prev, [activeSpelling.id]: true }));
+                        setIgnoredIds((prev) => ({
+                          ...prev,
+                          [activeSpelling.id]: true,
+                        }));
+                        void ignoreWritingIssue(
+                          scene.id,
+                          activeSpelling.id,
+                          activeSpelling.word,
+                          activeSpelling.rule
+                        );
                         setIssuePopover(null);
                       }}
                       className="px-3 py-1.5 rounded-control text-xs font-medium text-text-muted hover:text-text hover:bg-surface transition-colors duration-ui"
@@ -1491,7 +1641,17 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       {/* Quiet Bottom Status Line */}
       <footer className="h-9 px-6 flex items-center justify-center shrink-0 relative">
         <div className={`w-full ${widthClass} flex items-center justify-between text-xs text-text-muted tabular-nums`}>
-          <span>{scene.wordCount.toLocaleString()} words</span>
+          <div className="flex items-center gap-3">
+            <span>{scene.wordCount.toLocaleString()} words</span>
+            <button
+              type="button"
+              onClick={onOpenWritingSettings}
+              className="text-text-muted hover:text-text transition-colors duration-ui"
+              title="Spelling & grammar settings"
+            >
+              {spellingCount} spelling · {grammarCount} grammar
+            </button>
+          </div>
           <div className="flex items-center gap-4">
             <button
               type="button"

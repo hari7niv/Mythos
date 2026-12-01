@@ -287,6 +287,62 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    id: 5,
+    name: '005_hierarchical_summaries',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scene_summaries (
+          scene_id TEXT PRIMARY KEY REFERENCES scenes(id) ON DELETE CASCADE,
+          summary TEXT NOT NULL DEFAULT '',
+          source_hash TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+
+        ALTER TABLE chapter_summaries ADD COLUMN source_hash TEXT NOT NULL DEFAULT '';
+        ALTER TABLE chapter_summaries ADD COLUMN chapter_number INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE chapter_summaries ADD COLUMN max_story_time REAL NOT NULL DEFAULT 1000;
+
+        ALTER TABLE books_meta ADD COLUMN synopsis TEXT NOT NULL DEFAULT '';
+        ALTER TABLE books_meta ADD COLUMN synopsis_hash TEXT NOT NULL DEFAULT '';
+        ALTER TABLE books_meta ADD COLUMN synopsis_updated_at TEXT;
+
+        ALTER TABLE embeddings ADD COLUMN text_hash TEXT NOT NULL DEFAULT '';
+      `);
+    },
+  },
+  {
+    id: 6,
+    name: '006_spelling_and_grammar',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS book_dictionary (
+          word_lower TEXT PRIMARY KEY,
+          word TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('custom','ignored')),
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paragraph_writing_issues (
+          id TEXT PRIMARY KEY,
+          scene_id TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+          paragraph_id TEXT NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE,
+          paragraph_idx INTEGER NOT NULL,
+          source_hash TEXT NOT NULL,
+          issue_type TEXT NOT NULL CHECK (issue_type IN ('spelling','grammar')),
+          word TEXT NOT NULL,
+          offset INTEGER NOT NULL DEFAULT 0,
+          length INTEGER NOT NULL DEFAULT 0,
+          suggestions_json TEXT NOT NULL DEFAULT '[]',
+          rule TEXT NOT NULL DEFAULT '',
+          message TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_writing_issues_scene
+          ON paragraph_writing_issues(scene_id, paragraph_idx);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: Database.Database): number[] {

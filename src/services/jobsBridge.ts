@@ -30,6 +30,16 @@ export const jobsBridge = {
     return EMPTY_SNAPSHOT(bookId);
   },
 
+  async flushChapterSummary(
+    bookId: string,
+    chapterNumber: number
+  ): Promise<{ ok: boolean }> {
+    if (window.electronAPI?.jobs?.flushChapterSummary) {
+      return window.electronAPI.jobs.flushChapterSummary(bookId, chapterNumber);
+    }
+    return { ok: true };
+  },
+
   async getStatus(bookId: string): Promise<JobQueueSnapshot> {
     if (window.electronAPI?.jobs?.getStatus) {
       return window.electronAPI.jobs.getStatus(bookId);

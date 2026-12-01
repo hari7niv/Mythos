@@ -15,12 +15,14 @@ interface TopBarProps {
   onOpenTypography?: () => void;
   onOpenModels?: () => void;
   onOpenAttributes?: () => void;
+  onOpenWritingSettings?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   onOpenTypography,
   onOpenModels,
   onOpenAttributes,
+  onOpenWritingSettings,
 }) => {
   const {
     screen,
@@ -284,6 +286,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <span>Attributes</span>
                   <span className="text-xs text-text-muted">Traits, states & synonyms</span>
+                </button>
+              )}
+
+              {onOpenWritingSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenWritingSettings();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                >
+                  <span>Spelling & grammar</span>
+                  <span className="text-xs text-text-muted">Dictionary & LanguageTool</span>
                 </button>
               )}
 

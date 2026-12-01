@@ -9,6 +9,7 @@ export const LoreDrawer: React.FC = () => {
     entities,
     scrubChapter,
     loreHistory,
+    streamingAskStory,
     askLore,
     jumpToCitation,
     toggleLoreDrawer,
@@ -89,8 +90,15 @@ export const LoreDrawer: React.FC = () => {
       {/* Results Feed */}
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
         {isQuerying && (
-          <div className="text-xs text-text-muted">
-            Searching Chapters 1–{scrubChapter}…
+          <div className="space-y-1.5 pb-4 border-b border-border">
+            <div className="text-xs text-text-muted">
+              Searching Chapters 1–{scrubChapter}…
+            </div>
+            {streamingAskStory && !streamingAskStory.characterId && streamingAskStory.text && (
+              <p className="text-sm text-text-muted leading-relaxed whitespace-pre-wrap">
+                {streamingAskStory.text}
+              </p>
+            )}
           </div>
         )}
 

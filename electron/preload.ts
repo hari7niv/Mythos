@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AnalyzeParagraphPayload,
+  AskStoryStreamChunk,
   AttributeRegistryConfig,
   BookRecord,
   CanonConflict,
@@ -18,6 +19,7 @@ import type {
   SceneItem,
   SceneTimeMode,
   SceneTimeSuggestion,
+  SpellingIssue,
   StoryTimeAnchor,
   SuggestedEntity,
   SyncParagraphsPayload,
@@ -83,6 +85,8 @@ const electronAPI: ElectronAPI = {
     rescanChapter: (bookId: string, chapterNumber: number) =>
       ipcRenderer.invoke('jobs:rescanChapter', bookId, chapterNumber),
     rescanBook: (bookId: string) => ipcRenderer.invoke('jobs:rescanBook', bookId),
+    flushChapterSummary: (bookId: string, chapterNumber: number) =>
+      ipcRenderer.invoke('jobs:flushChapterSummary', bookId, chapterNumber),
     getStatus: (bookId: string) => ipcRenderer.invoke('jobs:getStatus', bookId),
     onStatusChanged: (cb: (snapshot: JobQueueSnapshot) => void) => {
       const listener = (_event: unknown, snapshot: JobQueueSnapshot) => cb(snapshot);
@@ -197,11 +201,52 @@ const electronAPI: ElectronAPI = {
       };
     },
   },
+  writing: {
+    getSceneIssues: (bookId: string, sceneId: string) =>
+      ipcRenderer.invoke('writing:getSceneIssues', bookId, sceneId),
+    addToDictionary: (bookId: string, word: string) =>
+      ipcRenderer.invoke('writing:addToDictionary', bookId, word),
+    ignoreIssue: (
+      bookId: string,
+      sceneId: string,
+      issueId: string,
+      word: string,
+      rule?: string
+    ) =>
+      ipcRenderer.invoke('writing:ignoreIssue', bookId, sceneId, issueId, word, rule),
+    recheckScene: (bookId: string, sceneId: string) =>
+      ipcRenderer.invoke('writing:recheckScene', bookId, sceneId),
+    getBookDictionary: (bookId: string) =>
+      ipcRenderer.invoke('writing:getBookDictionary', bookId),
+    removeFromDictionary: (bookId: string, word: string) =>
+      ipcRenderer.invoke('writing:removeFromDictionary', bookId, word),
+    getLanguageToolStatus: () =>
+      ipcRenderer.invoke('writing:getLanguageToolStatus'),
+    onIssuesChanged: (
+      cb: (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
+    ) => {
+      const listener = (
+        _event: unknown,
+        payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }
+      ) => cb(payload);
+      ipcRenderer.on('writing:issuesChanged', listener);
+      return () => {
+        ipcRenderer.removeListener('writing:issuesChanged', listener);
+      };
+    },
+  },
   ai: {
     analyzeParagraph: (payload: AnalyzeParagraphPayload) =>
       ipcRenderer.invoke('ai:analyzeParagraph', payload),
     askLore: (query: string, scope: LoreQueryScope) =>
       ipcMainFallback(query, scope),
+    onAskStoryStream: (cb: (chunk: AskStoryStreamChunk) => void) => {
+      const listener = (_event: unknown, chunk: AskStoryStreamChunk) => cb(chunk);
+      ipcRenderer.on('askStory:stream', listener);
+      return () => {
+        ipcRenderer.removeListener('askStory:stream', listener);
+      };
+    },
   },
 };
 

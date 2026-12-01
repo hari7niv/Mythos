@@ -47,6 +47,12 @@ function getBackend(): BackendClient {
     client.onProjectDelta((delta) => {
       mainWindow?.webContents.send('project:delta', delta);
     });
+    client.onAskStoryStream((chunk) => {
+      mainWindow?.webContents.send('askStory:stream', chunk);
+    });
+    client.onWritingIssuesChanged((payload) => {
+      mainWindow?.webContents.send('writing:issuesChanged', payload);
+    });
     backendClient = client;
   }
   return backendClient;
@@ -326,6 +332,12 @@ function registerIpcHandlers(): void {
     backend.graphGetDerived(bookId, upToStoryTime)
   );
 
+  ipcMain.handle(
+    'jobs:flushChapterSummary',
+    (_event, bookId: string, chapterNumber: number) =>
+      backend.jobsFlushChapterSummary(bookId, chapterNumber)
+  );
+
   ipcMain.handle('ai:analyzeParagraph', async (_event, payload) => {
     return {
       sceneId: payload?.sceneId,
@@ -334,9 +346,51 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('ai:askLore', async () => {
-    return null;
-  });
+  ipcMain.handle('ai:askLore', (_event, query: string, scope) =>
+    backend.aiAskLore(query, scope)
+  );
+
+  ipcMain.handle(
+    'writing:getSceneIssues',
+    (_event, bookId: string, sceneId: string) =>
+      backend.writingGetSceneIssues(bookId, sceneId)
+  );
+
+  ipcMain.handle(
+    'writing:addToDictionary',
+    (_event, bookId: string, word: string) =>
+      backend.writingAddToDictionary(bookId, word)
+  );
+
+  ipcMain.handle(
+    'writing:ignoreIssue',
+    (
+      _event,
+      bookId: string,
+      sceneId: string,
+      issueId: string,
+      word: string,
+      rule?: string
+    ) => backend.writingIgnoreIssue(bookId, sceneId, issueId, word, rule)
+  );
+
+  ipcMain.handle('writing:recheckScene', (_event, bookId: string, sceneId: string) =>
+    backend.writingRecheckScene(bookId, sceneId)
+  );
+
+  ipcMain.handle('writing:getBookDictionary', (_event, bookId: string) =>
+    backend.writingGetBookDictionary(bookId)
+  );
+
+  ipcMain.handle(
+    'writing:removeFromDictionary',
+    (_event, bookId: string, word: string) =>
+      backend.writingRemoveFromDictionary(bookId, word)
+  );
+
+  ipcMain.handle('writing:getLanguageToolStatus', () =>
+    backend.writingGetLanguageToolStatus()
+  );
 }
 
 app.whenReady().then(() => {

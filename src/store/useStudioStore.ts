@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import { SAMPLE_PROJECT } from '@/data/sampleManuscript';
 import { bookStorageBridge } from '@/services/bookStorageBridge';
+import { jobsBridge } from '@/services/jobsBridge';
 import { loreBridge } from '@/services/loreBridge';
 import { storyTimeBridge } from '@/services/storyTimeBridge';
 import { timelineGraphBridge } from '@/services/timelineGraphBridge';
+import { writingBridge } from '@/services/writingBridge';
 import type {
   AppScreen,
   BinderNode,
@@ -23,6 +25,8 @@ import type {
   RelationshipEdge,
   SceneItem,
   SceneTimeMode,
+  SpellGrammarSettings,
+  SpellingIssue,
   StoryTimeAnchor,
   ThemeMode,
   TimelineFilterState,
@@ -112,6 +116,12 @@ interface StudioState {
   causalLinks: CausalLink[];
   worldEvents: WorldEventBeat[];
   loreHistory: LoreQAEntry[];
+  streamingAskStory: {
+    queryId: string;
+    query: string;
+    characterId?: string;
+    text: string;
+  } | null;
   timelineFilters: TimelineFilterState;
   projectDeltaNonce: number;
 
@@ -145,6 +155,7 @@ interface StudioState {
   setThemeMode: (mode: ThemeMode, scope?: 'global' | 'book') => void;
   updateTypography: (patch: Partial<TypographySettings>, scope?: 'global' | 'book') => void;
   setUseBookTypography: (useForBookOnly: boolean) => void;
+  updateSpellGrammarSettings: (patch: Partial<SpellGrammarSettings>) => Promise<void>;
   setEditorMode: (mode: EditorDisplayMode) => void;
   toggleFocusMode: () => void;
   toggleBinder: () => void;
@@ -199,7 +210,27 @@ interface StudioState {
   ) => Promise<void>;
   jumpToCitation: (sceneId: string, paragraphIndex: number) => void;
   updateSceneContent: (sceneId: string, html: string) => void;
-  fixSpellingIssue: (sceneId: string, issueId: string) => void;
+  fixSpellingIssue: (
+    sceneId: string,
+    issueId: string,
+    chosenSuggestion?: string
+  ) => void;
+  setSceneWritingIssues: (
+    bookId: string,
+    sceneId: string,
+    issues: SpellingIssue[]
+  ) => void;
+  addWordToDictionary: (
+    sceneId: string,
+    issueId: string,
+    word: string
+  ) => Promise<void>;
+  ignoreWritingIssue: (
+    sceneId: string,
+    issueId: string,
+    word: string,
+    rule?: string
+  ) => Promise<void>;
   reorderScenesInBinder: (draggedSceneId: string, targetSceneId: string) => void;
   reorderScenesTimeline: (draggedSceneId: string, targetSceneId: string) => void;
 
@@ -485,6 +516,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     causalLinks: SAMPLE_PROJECT.causalLinks,
     worldEvents: SAMPLE_PROJECT.worldEvents,
     loreHistory: SAMPLE_PROJECT.loreHistory,
+    streamingAskStory: null,
     timelineFilters: DEFAULT_TIMELINE_FILTERS,
     projectDeltaNonce: 0,
 
@@ -791,6 +823,37 @@ export const useStudioStore = create<StudioState>((set, get) => {
         });
       }
       scheduleAutosave();
+    },
+
+    updateSpellGrammarSettings: async (patch) => {
+      const state = get();
+      const prev: SpellGrammarSettings = state.globalSettings.spellGrammar ?? {
+        dictionaryLocale: 'en-US',
+        languageToolEnabled: false,
+        allowFragmentsInFiction: true,
+      };
+      const nextGlobal: GlobalSettings = {
+        ...state.globalSettings,
+        spellGrammar: {
+          ...prev,
+          ...patch,
+        },
+      };
+      set({ globalSettings: nextGlobal });
+      await bookStorageBridge.saveSettings(nextGlobal);
+      if (state.currentBookId && state.activeSceneId) {
+        const updated = await writingBridge.recheckScene(
+          state.currentBookId,
+          state.activeSceneId
+        );
+        if (updated) {
+          get().setSceneWritingIssues(
+            state.currentBookId,
+            state.activeSceneId,
+            updated
+          );
+        }
+      }
     },
 
     setEditorMode: (mode) => set({ editorMode: mode }),
@@ -1441,12 +1504,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     selectScene: (sceneId) => {
-      const scene = get().scenes[sceneId];
+      const state = get();
+      const prevScene = state.scenes[state.activeSceneId];
+      const scene = state.scenes[sceneId];
       if (!scene) return;
+      if (
+        state.currentBookId &&
+        prevScene &&
+        prevScene.chapterNumber > 0 &&
+        prevScene.chapterNumber !== scene.chapterNumber
+      ) {
+        void jobsBridge
+          .flushChapterSummary(state.currentBookId, prevScene.chapterNumber)
+          .catch(() => {});
+      }
       set({
         activeSceneId: sceneId,
         selectedBinderNodeId: `b-${sceneId}`,
-        scrubChapter: scene.chapterNumber > 0 ? Math.min(get().totalChapters, scene.chapterNumber) : get().scrubChapter,
+        scrubChapter:
+          scene.chapterNumber > 0
+            ? Math.min(state.totalChapters, scene.chapterNumber)
+            : state.scrubChapter,
       });
     },
 
@@ -1514,15 +1592,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
       scheduleAutosave();
     },
 
-    fixSpellingIssue: (sceneId, issueId) => {
+    fixSpellingIssue: (sceneId, issueId, chosenSuggestion) => {
       const scene = get().scenes[sceneId];
       if (!scene) return;
       const issue = scene.spellingIssues.find((i) => i.id === issueId);
       if (!issue) return;
 
+      const replacement = chosenSuggestion ?? issue.suggestion;
+      if (!replacement) return;
+
       const escaped = issue.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`\\b${escaped}\\b`, 'i');
-      const nextHtml = scene.contentHtml.replace(regex, issue.suggestion);
+      const regex =
+        issue.type === 'spelling'
+          ? new RegExp(`\\b${escaped}\\b`, 'i')
+          : new RegExp(escaped);
+      const nextHtml = scene.contentHtml.replace(regex, replacement);
 
       const updatedScene: SceneItem = {
         ...scene,
@@ -1536,6 +1620,66 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }));
       loreBridge.saveScene(updatedScene);
       scheduleAutosave();
+    },
+
+    setSceneWritingIssues: (bookId, sceneId, issues) => {
+      const state = get();
+      if (state.currentBookId !== bookId) return;
+      const scene = state.scenes[sceneId];
+      if (!scene) return;
+      set({
+        scenes: {
+          ...state.scenes,
+          [sceneId]: {
+            ...scene,
+            spellingIssues: issues,
+          },
+        },
+      });
+    },
+
+    addWordToDictionary: async (sceneId, issueId, word) => {
+      const state = get();
+      const scene = state.scenes[sceneId];
+      const lower = word.trim().toLowerCase();
+      if (scene) {
+        const filtered = scene.spellingIssues.filter(
+          (i) => i.id !== issueId && i.word.toLowerCase() !== lower
+        );
+        const updatedScene: SceneItem = {
+          ...scene,
+          spellingIssues: filtered,
+        };
+        set((s) => ({
+          scenes: { ...s.scenes, [sceneId]: updatedScene },
+        }));
+      }
+      if (state.currentBookId) {
+        await writingBridge.addToDictionary(state.currentBookId, word);
+      }
+    },
+
+    ignoreWritingIssue: async (sceneId, issueId, word, rule) => {
+      const state = get();
+      const scene = state.scenes[sceneId];
+      if (scene) {
+        const updatedScene: SceneItem = {
+          ...scene,
+          spellingIssues: scene.spellingIssues.filter((i) => i.id !== issueId),
+        };
+        set((s) => ({
+          scenes: { ...s.scenes, [sceneId]: updatedScene },
+        }));
+      }
+      if (state.currentBookId) {
+        await writingBridge.ignoreIssue(
+          state.currentBookId,
+          sceneId,
+          issueId,
+          word,
+          rule
+        );
+      }
     },
 
     reorderScenesInBinder: (draggedSceneId, targetSceneId) => {
@@ -1772,24 +1916,65 @@ export const useStudioStore = create<StudioState>((set, get) => {
     askLore: async (query, characterId) => {
       const state = get();
       const activeScene = state.scenes[state.activeSceneId];
-      const entry = await loreBridge.askLore(
-        query,
-        {
-          maxChapter: state.scrubChapter,
-          activeSceneId: state.activeSceneId,
-          castIds: activeScene?.castIds || [],
-          characterId,
-        },
-        {
-          scenes: state.scenes,
-          entities: state.entities,
-        }
-      );
+      const queryId = `ask-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-      set((s) => ({
-        loreHistory: [entry, ...s.loreHistory],
-      }));
-      scheduleAutosave();
+      set({
+        streamingAskStory: {
+          queryId,
+          query,
+          characterId,
+          text: '',
+        },
+      });
+
+      const unsubscribe = loreBridge.onAskStoryStream((chunk) => {
+        if (chunk.queryId !== queryId) return;
+        if (chunk.done) return;
+        set((s) => {
+          if (!s.streamingAskStory || s.streamingAskStory.queryId !== queryId) {
+            return s;
+          }
+          return {
+            streamingAskStory: {
+              ...s.streamingAskStory,
+              text: s.streamingAskStory.text + chunk.token,
+            },
+          };
+        });
+      });
+
+      try {
+        const entry = await loreBridge.askLore(
+          query,
+          {
+            bookId: state.currentBookId || undefined,
+            queryId,
+            maxChapter: state.scrubChapter,
+            activeSceneId: state.activeSceneId,
+            castIds: activeScene?.castIds || [],
+            characterId,
+          },
+          {
+            scenes: state.scenes,
+            entities: state.entities,
+          }
+        );
+
+        set((s) => ({
+          loreHistory: [entry, ...s.loreHistory],
+          streamingAskStory:
+            s.streamingAskStory?.queryId === queryId ? null : s.streamingAskStory,
+        }));
+        scheduleAutosave();
+      } catch (err) {
+        set((s) => ({
+          streamingAskStory:
+            s.streamingAskStory?.queryId === queryId ? null : s.streamingAskStory,
+        }));
+        throw err;
+      } finally {
+        unsubscribe();
+      }
     },
   };
 });

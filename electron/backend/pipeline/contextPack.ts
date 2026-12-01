@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { getStateAtFromDb } from '../db/storyTime';
+import { getPreviousChaptersEndStateLines } from './summaries';
 
 export interface ContextPack {
   sceneMeta: {
@@ -12,6 +13,7 @@ export interface ContextPack {
     locationName: string | null;
   };
   chapterSummary: string | null;
+  previousChapterEndStates: string[];
   previousParagraphs: Array<{ idx: number; text: string }>;
   entityRoster: Array<{
     id: string;
@@ -149,6 +151,11 @@ export function buildExtractionContextPack(
   }
 
   const storyTime = sceneRow?.story_time ?? 1000;
+  const previousChapterEndStates = getPreviousChaptersEndStateLines(
+    db,
+    storyTime,
+    sceneRow?.chapter_id
+  );
   const knownFactsSnapshot: ContextPack['knownFactsSnapshot'] = [];
   for (const entId of mentionedIds) {
     const entName = entityNameById.get(entId);
@@ -184,6 +191,15 @@ export function buildExtractionContextPack(
       povName ? ` | POV=${povName}` : ''
     }${locationName ? ` | Location=${locationName}` : ''}`,
   ];
+
+  if (previousChapterEndStates.length > 0) {
+    sections.push(
+      `PREVIOUS CHAPTERS END STATES (STORY ORDER):\n${previousChapterEndStates
+        .slice(-5)
+        .join('\n')
+        .slice(0, 1400)}`
+    );
+  }
 
   if (chapterSummary) {
     sections.push(`CHAPTER SUMMARY SO FAR: ${chapterSummary.slice(0, 600)}`);
@@ -236,6 +252,7 @@ export function buildExtractionContextPack(
   return {
     sceneMeta,
     chapterSummary,
+    previousChapterEndStates,
     previousParagraphs,
     entityRoster,
     knownFactsSnapshot,

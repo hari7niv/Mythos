@@ -12,6 +12,8 @@ import type {
   RelationshipEdge,
   SceneTimeMode,
   SceneTimeSuggestion,
+  SpellGrammarSettings,
+  SpellingIssue,
   SuggestedEntity,
   SyncParagraphsPayload,
   WorldEventBeat,
@@ -24,9 +26,13 @@ import {
   type SqliteBookRepository,
 } from '../db';
 import { classifySceneTime } from '../pipeline/classifySceneTime';
+import { embedChangedParagraphs } from '../pipeline/embeddings';
 import { extractAndPersistParagraph } from '../pipeline/extractParagraph';
+import { generateChapterAndBookSummaries } from '../pipeline/summaries';
 import { runContradictionDetectionPipeline } from '../pipeline/verifyContradiction';
 import type { LLMProvider } from '../providers/types';
+import { checkAndPersistParagraphWritingIssues } from '../writing/checkParagraph';
+import type { LocalLanguageToolManager } from '../writing/languageTool';
 
 export interface AnalyzeJobPayload {
   sceneId: string;
@@ -77,6 +83,13 @@ export class JobQueue {
     issues: CanonConflict[];
   }) => void;
   private readonly onProjectDelta?: (delta: ProjectDeltaPayload) => void;
+  private readonly onWritingIssuesChanged?: (payload: {
+    bookId: string;
+    sceneId: string;
+    issues: SpellingIssue[];
+  }) => void;
+  private readonly languageTool?: LocalLanguageToolManager | null;
+  private readonly getSpellGrammarSettings?: () => SpellGrammarSettings;
   private readonly getExtractionProvider?: () => {
     provider: LLMProvider;
     model: string;
@@ -85,7 +98,13 @@ export class JobQueue {
     provider: LLMProvider;
     model: string;
   } | null;
+  private readonly getEmbeddingsProvider?: () => {
+    provider: LLMProvider;
+    model: string;
+  } | null;
   private readonly getContradictionThreshold?: () => number;
+  private readonly chapterIdleDelayMs: number;
+  private readonly chapterTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly runningLoops = new Map<string, Promise<void>>();
   private readonly cancelledJobIds = new Set<string>();
   private disposed = false;
@@ -104,6 +123,13 @@ export class JobQueue {
       issues: CanonConflict[];
     }) => void;
     onProjectDelta?: (delta: ProjectDeltaPayload) => void;
+    onWritingIssuesChanged?: (payload: {
+      bookId: string;
+      sceneId: string;
+      issues: SpellingIssue[];
+    }) => void;
+    languageTool?: LocalLanguageToolManager | null;
+    getSpellGrammarSettings?: () => SpellGrammarSettings;
     getExtractionProvider?: () => {
       provider: LLMProvider;
       model: string;
@@ -112,7 +138,12 @@ export class JobQueue {
       provider: LLMProvider;
       model: string;
     } | null;
+    getEmbeddingsProvider?: () => {
+      provider: LLMProvider;
+      model: string;
+    } | null;
     getContradictionThreshold?: () => number;
+    chapterIdleDelayMs?: number;
   }) {
     this.repo = params.repo;
     this.customAnalyzeHandler = params.analyzeHandler;
@@ -121,9 +152,14 @@ export class JobQueue {
     this.onSuggestedEntitiesChanged = params.onSuggestedEntitiesChanged;
     this.onIssuesChanged = params.onIssuesChanged;
     this.onProjectDelta = params.onProjectDelta;
+    this.onWritingIssuesChanged = params.onWritingIssuesChanged;
+    this.languageTool = params.languageTool;
+    this.getSpellGrammarSettings = params.getSpellGrammarSettings;
     this.getExtractionProvider = params.getExtractionProvider;
     this.getVerificationProvider = params.getVerificationProvider;
+    this.getEmbeddingsProvider = params.getEmbeddingsProvider;
     this.getContradictionThreshold = params.getContradictionThreshold;
+    this.chapterIdleDelayMs = params.chapterIdleDelayMs ?? 30_000;
   }
 
   private withDb<T>(bookId: string, fn: (db: Database.Database) => T): T {
@@ -355,8 +391,14 @@ export class JobQueue {
     }
 
     let changedOrRemoved = false;
+    let sceneChapterId: string | null = null;
     this.withDb(payload.bookId, (db) => {
       const tx = db.transaction(() => {
+        const scRow = db
+          .prepare('SELECT chapter_id FROM scenes WHERE id = ?')
+          .get(payload.sceneId) as { chapter_id: string | null } | undefined;
+        sceneChapterId = scRow?.chapter_id ?? null;
+
         const diff = diffAndSyncSceneParagraphs(
           db,
           payload.sceneId,
@@ -373,6 +415,10 @@ export class JobQueue {
       });
       tx();
     });
+
+    if (changedOrRemoved && sceneChapterId && this.getExtractionProvider) {
+      this.scheduleChapterSummary(payload.bookId, sceneChapterId);
+    }
 
     if (changedOrRemoved && this.onIssuesChanged) {
       const issues = this.withDb(payload.bookId, (db) => getIssuesFromDb(db));
@@ -511,8 +557,64 @@ export class JobQueue {
     }
   }
 
+  scheduleChapterSummary(bookId: string, chapterId: string): void {
+    if (this.disposed) return;
+    const key = `${bookId}::${chapterId}`;
+    const prev = this.chapterTimers.get(key);
+    if (prev) clearTimeout(prev);
+
+    const timer = setTimeout(() => {
+      this.chapterTimers.delete(key);
+      this.summarizeChapterById(bookId, chapterId).catch(() => {});
+    }, this.chapterIdleDelayMs);
+    this.chapterTimers.set(key, timer);
+  }
+
+  async flushChapterSummary(bookId: string, chapterNumber: number): Promise<void> {
+    const filePath = this.repo.bookFilePath(bookId);
+    if (!fs.existsSync(filePath)) return;
+
+    const chRow = this.withDb(bookId, (db) =>
+      db
+        .prepare('SELECT id FROM chapters WHERE chapter_number = ? LIMIT 1')
+        .get(chapterNumber) as { id: string } | undefined
+    );
+    if (!chRow) return;
+
+    const key = `${bookId}::${chRow.id}`;
+    const prev = this.chapterTimers.get(key);
+    if (prev) {
+      clearTimeout(prev);
+      this.chapterTimers.delete(key);
+    }
+
+    await this.summarizeChapterById(bookId, chRow.id);
+  }
+
+  async summarizeChapterById(bookId: string, chapterId: string): Promise<void> {
+    if (this.disposed) return;
+    const extractionPair = this.getExtractionProvider?.() || null;
+    if (!extractionPair) return;
+    const filePath = this.repo.bookFilePath(bookId);
+    if (!fs.existsSync(filePath)) return;
+
+    await this.waitUntilIdle(bookId);
+    await this.withDbAsync(bookId, async (db) => {
+      await generateChapterAndBookSummaries({
+        db,
+        provider: extractionPair.provider,
+        model: extractionPair.model,
+        chapterId,
+      });
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
+    for (const timer of this.chapterTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.chapterTimers.clear();
   }
 
   private async processLoop(bookId: string): Promise<void> {
@@ -752,6 +854,67 @@ export class JobQueue {
             } catch {
               // Ignore secondary classification error
             }
+          }
+        }
+
+        // Run offline nspell spellcheck & optional local LanguageTool on paragraph completion
+        if (!this.cancelledJobIds.has(claimed.id)) {
+          try {
+            const paraTextRow = this.withDb(bookId, (db) =>
+              db
+                .prepare(
+                  `SELECT text, text_hash AS textHash, idx FROM paragraphs WHERE id = ? AND text_hash = ?`
+                )
+                .get(
+                  claimed.payloadObj.paragraphId,
+                  claimed.payloadObj.textHash
+                ) as { text: string; textHash: string; idx: number } | undefined
+            );
+            if (paraTextRow) {
+              const spellSettings: SpellGrammarSettings =
+                this.getSpellGrammarSettings?.() ??
+                this.repo.getSettings().spellGrammar ?? {
+                  dictionaryLocale: 'en-US',
+                  languageToolEnabled: false,
+                  allowFragmentsInFiction: true,
+                };
+              const updatedIssues = await this.withDbAsync(bookId, (db) =>
+                checkAndPersistParagraphWritingIssues({
+                  db,
+                  sceneId: claimed.payloadObj.sceneId,
+                  paragraphId: claimed.payloadObj.paragraphId,
+                  paragraphIndex: paraTextRow.idx,
+                  text: paraTextRow.text,
+                  sourceHash: paraTextRow.textHash,
+                  settings: spellSettings,
+                  languageTool: this.languageTool,
+                })
+              );
+              this.onWritingIssuesChanged?.({
+                bookId,
+                sceneId: claimed.payloadObj.sceneId,
+                issues: updatedIssues,
+              });
+            }
+          } catch {
+            // Spelling/grammar check is best-effort and never blocks analysis queue
+          }
+        }
+
+        // Generate embedding in background ONLY for this changed paragraph
+        const embeddingsPair = this.getEmbeddingsProvider?.() || null;
+        if (embeddingsPair && !this.cancelledJobIds.has(claimed.id)) {
+          try {
+            await this.withDbAsync(bookId, async (db) => {
+              await embedChangedParagraphs({
+                db,
+                provider: embeddingsPair.provider,
+                model: embeddingsPair.model,
+                paragraphIds: [claimed.payloadObj.paragraphId],
+              });
+            });
+          } catch {
+            // Embedding generation is best-effort background work
           }
         }
 

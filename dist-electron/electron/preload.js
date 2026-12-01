@@ -47,6 +47,7 @@ const electronAPI = {
         syncParagraphs: (payload) => electron_1.ipcRenderer.invoke('jobs:syncParagraphs', payload),
         rescanChapter: (bookId, chapterNumber) => electron_1.ipcRenderer.invoke('jobs:rescanChapter', bookId, chapterNumber),
         rescanBook: (bookId) => electron_1.ipcRenderer.invoke('jobs:rescanBook', bookId),
+        flushChapterSummary: (bookId, chapterNumber) => electron_1.ipcRenderer.invoke('jobs:flushChapterSummary', bookId, chapterNumber),
         getStatus: (bookId) => electron_1.ipcRenderer.invoke('jobs:getStatus', bookId),
         onStatusChanged: (cb) => {
             const listener = (_event, snapshot) => cb(snapshot);
@@ -119,9 +120,32 @@ const electronAPI = {
             };
         },
     },
+    writing: {
+        getSceneIssues: (bookId, sceneId) => electron_1.ipcRenderer.invoke('writing:getSceneIssues', bookId, sceneId),
+        addToDictionary: (bookId, word) => electron_1.ipcRenderer.invoke('writing:addToDictionary', bookId, word),
+        ignoreIssue: (bookId, sceneId, issueId, word, rule) => electron_1.ipcRenderer.invoke('writing:ignoreIssue', bookId, sceneId, issueId, word, rule),
+        recheckScene: (bookId, sceneId) => electron_1.ipcRenderer.invoke('writing:recheckScene', bookId, sceneId),
+        getBookDictionary: (bookId) => electron_1.ipcRenderer.invoke('writing:getBookDictionary', bookId),
+        removeFromDictionary: (bookId, word) => electron_1.ipcRenderer.invoke('writing:removeFromDictionary', bookId, word),
+        getLanguageToolStatus: () => electron_1.ipcRenderer.invoke('writing:getLanguageToolStatus'),
+        onIssuesChanged: (cb) => {
+            const listener = (_event, payload) => cb(payload);
+            electron_1.ipcRenderer.on('writing:issuesChanged', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('writing:issuesChanged', listener);
+            };
+        },
+    },
     ai: {
         analyzeParagraph: (payload) => electron_1.ipcRenderer.invoke('ai:analyzeParagraph', payload),
         askLore: (query, scope) => ipcMainFallback(query, scope),
+        onAskStoryStream: (cb) => {
+            const listener = (_event, chunk) => cb(chunk);
+            electron_1.ipcRenderer.on('askStory:stream', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('askStory:stream', listener);
+            };
+        },
     },
 };
 function ipcMainFallback(query, scope) {

@@ -192,6 +192,16 @@ body,
   padding: 0 2px;
 }
 
+.inline-issue-grammar {
+  text-decoration: underline dotted rgb(var(--color-accent));
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+  background-color: rgb(var(--color-accent) / 0.06);
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
 /* Quiet @Entity Mention */
 .entity-mention {
   cursor: pointer;

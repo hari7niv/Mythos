@@ -16,6 +16,8 @@ class BackendClient {
     suggestedEntityListeners = new Set();
     issuesChangedListeners = new Set();
     projectDeltaListeners = new Set();
+    askStoryStreamListeners = new Set();
+    writingIssuesListeners = new Set();
     constructor(userDataPath, workerScriptPath) {
         const scriptPath = workerScriptPath || path_1.default.join(__dirname, 'worker.js');
         this.worker = new worker_threads_1.Worker(scriptPath, {
@@ -40,6 +42,12 @@ class BackendClient {
                 }
                 else if (msg.channel === 'project:delta') {
                     this.projectDeltaListeners.forEach((cb) => cb(msg.payload));
+                }
+                else if (msg.channel === 'askStory:stream') {
+                    this.askStoryStreamListeners.forEach((cb) => cb(msg.payload));
+                }
+                else if (msg.channel === 'writing:issuesChanged') {
+                    this.writingIssuesListeners.forEach((cb) => cb(msg.payload));
                 }
                 return;
             }
@@ -103,6 +111,18 @@ class BackendClient {
         this.projectDeltaListeners.add(cb);
         return () => {
             this.projectDeltaListeners.delete(cb);
+        };
+    }
+    onAskStoryStream(cb) {
+        this.askStoryStreamListeners.add(cb);
+        return () => {
+            this.askStoryStreamListeners.delete(cb);
+        };
+    }
+    onWritingIssuesChanged(cb) {
+        this.writingIssuesListeners.add(cb);
+        return () => {
+            this.writingIssuesListeners.delete(cb);
         };
     }
     setSecrets(secrets) {
@@ -248,6 +268,33 @@ class BackendClient {
     }
     graphGetDerived(bookId, upToStoryTime) {
         return this.call('graphGetDerived', bookId, upToStoryTime);
+    }
+    jobsFlushChapterSummary(bookId, chapterNumber) {
+        return this.call('jobsFlushChapterSummary', bookId, chapterNumber);
+    }
+    aiAskLore(query, scope) {
+        return this.call('aiAskLore', query, scope);
+    }
+    writingGetSceneIssues(bookId, sceneId) {
+        return this.call('writingGetSceneIssues', bookId, sceneId);
+    }
+    writingAddToDictionary(bookId, word) {
+        return this.call('writingAddToDictionary', bookId, word);
+    }
+    writingIgnoreIssue(bookId, sceneId, issueId, word, rule) {
+        return this.call('writingIgnoreIssue', bookId, sceneId, issueId, word, rule);
+    }
+    writingRecheckScene(bookId, sceneId) {
+        return this.call('writingRecheckScene', bookId, sceneId);
+    }
+    writingGetBookDictionary(bookId) {
+        return this.call('writingGetBookDictionary', bookId);
+    }
+    writingRemoveFromDictionary(bookId, word) {
+        return this.call('writingRemoveFromDictionary', bookId, word);
+    }
+    writingGetLanguageToolStatus() {
+        return this.call('writingGetLanguageToolStatus');
     }
     async dispose() {
         await this.worker.terminate();

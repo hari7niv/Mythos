@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.estimateTokens = estimateTokens;
 exports.buildExtractionContextPack = buildExtractionContextPack;
 const storyTime_1 = require("../db/storyTime");
+const summaries_1 = require("./summaries");
 const MAX_TOKENS_BUDGET = 2500;
 const CHARS_PER_TOKEN = 4;
 const MAX_CHARS_BUDGET = MAX_TOKENS_BUDGET * CHARS_PER_TOKEN; // 10,000 chars
@@ -90,6 +91,7 @@ function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText) {
         }
     }
     const storyTime = sceneRow?.story_time ?? 1000;
+    const previousChapterEndStates = (0, summaries_1.getPreviousChaptersEndStateLines)(db, storyTime, sceneRow?.chapter_id);
     const knownFactsSnapshot = [];
     for (const entId of mentionedIds) {
         const entName = entityNameById.get(entId);
@@ -122,6 +124,12 @@ function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText) {
     const sections = [
         `SCENE: Ch. ${sceneMeta.chapterNumber} "${sceneMeta.title}" | time_mode=${sceneMeta.timeMode} | story_time=${sceneMeta.storyTime}${povName ? ` | POV=${povName}` : ''}${locationName ? ` | Location=${locationName}` : ''}`,
     ];
+    if (previousChapterEndStates.length > 0) {
+        sections.push(`PREVIOUS CHAPTERS END STATES (STORY ORDER):\n${previousChapterEndStates
+            .slice(-5)
+            .join('\n')
+            .slice(0, 1400)}`);
+    }
     if (chapterSummary) {
         sections.push(`CHAPTER SUMMARY SO FAR: ${chapterSummary.slice(0, 600)}`);
     }
@@ -159,6 +167,7 @@ function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText) {
     return {
         sceneMeta,
         chapterSummary,
+        previousChapterEndStates,
         previousParagraphs,
         entityRoster,
         knownFactsSnapshot,
