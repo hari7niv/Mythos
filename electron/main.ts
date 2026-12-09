@@ -1,14 +1,29 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage } from 'electron';
 import fs from 'fs';
 import path from 'path';
-import type { ProviderConfigInput } from '../src/types/studio';
+import type { ModelRole, ProviderConfigInput } from '../src/types/studio';
 import { BackendClient } from './backend/client';
 import { SecretsStore, type SecretCipher } from './backend/secrets';
 
-const isDev = !app.isPackaged;
+const devServerUrl = !app.isPackaged
+  ? process.env.VITE_DEV_SERVER_URL?.trim()
+  : undefined;
 let mainWindow: BrowserWindow | null = null;
 let backendClient: BackendClient | null = null;
 let secretsStore: SecretsStore | null = null;
+let isQuitting = false;
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
 
 function getSecretsStore(): SecretsStore {
   if (!secretsStore) {
@@ -28,7 +43,9 @@ function getBackend(): BackendClient {
   if (!backendClient) {
     const client = new BackendClient(app.getPath('userData'));
     const secrets = getSecretsStore().getAllDecrypted();
-    client.setSecrets(secrets).catch(() => {});
+    client
+      .setSecrets(secrets, safeStorage.isEncryptionAvailable())
+      .catch(() => {});
     client.onPullProgress((progress) => {
       mainWindow?.webContents.send('models:pullProgress', progress);
     });
@@ -52,6 +69,9 @@ function getBackend(): BackendClient {
     });
     client.onWritingIssuesChanged((payload) => {
       mainWindow?.webContents.send('writing:issuesChanged', payload);
+    });
+    client.onWorkerStatus((status) => {
+      mainWindow?.webContents.send('worker:status', status);
     });
     backendClient = client;
   }
@@ -78,11 +98,16 @@ function createWindow(): void {
     },
   });
 
-  if (isDev) {
-    const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
-    mainWindow.loadURL(devUrl);
+  if (devServerUrl) {
+    mainWindow.loadURL(devServerUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    const prodCandidates = [
+      path.resolve(__dirname, '../../dist/index.html'),
+      path.join(app.getAppPath(), 'dist/index.html'),
+    ];
+    const prodHtmlPath =
+      prodCandidates.find((p) => fs.existsSync(p)) ?? prodCandidates[0];
+    mainWindow.loadFile(prodHtmlPath);
   }
 
   mainWindow.on('closed', () => {
@@ -178,7 +203,10 @@ function registerIpcHandlers(): void {
       secrets.setSecret(providerId, input.apiKey.trim());
     }
 
-    await backend.setSecrets(secrets.getAllDecrypted());
+    await backend.setSecrets(
+      secrets.getAllDecrypted(),
+      safeStorage.isEncryptionAvailable()
+    );
     return backend.modelsSaveProvider({
       id: providerId,
       name: input.name,
@@ -190,12 +218,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('models:deleteProvider', async (_event, providerId: string) => {
     secrets.deleteSecret(providerId);
-    await backend.setSecrets(secrets.getAllDecrypted());
+    await backend.setSecrets(
+      secrets.getAllDecrypted(),
+      safeStorage.isEncryptionAvailable()
+    );
     return backend.modelsDeleteProvider(providerId);
   });
 
   ipcMain.handle('models:setLocalOnly', (_event, localOnly: boolean) =>
     backend.modelsSetLocalOnly(localOnly)
+  );
+
+  ipcMain.handle('models:setTrustedLanHosts', (_event, hosts: string[]) =>
+    backend.modelsSetTrustedLanHosts(hosts)
+  );
+
+  ipcMain.handle('models:setOnboardingCompleted', (_event, completed: boolean) =>
+    backend.modelsSetOnboardingCompleted(completed)
   );
 
   ipcMain.handle('models:assignRole', (_event, role, assignment) =>
@@ -208,6 +247,20 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('models:testConnection', (_event, providerId: string) =>
     backend.modelsTestConnection(providerId)
+  );
+
+  ipcMain.handle('models:testRole', (_event, role: ModelRole) =>
+    backend.modelsTestRole(role)
+  );
+
+  ipcMain.handle('models:detectLocalProviders', () =>
+    backend.modelsDetectLocalProviders()
+  );
+
+  ipcMain.handle(
+    'models:testSampleExtraction',
+    (_event, providerId: string, model: string) =>
+      backend.modelsTestSampleExtraction(providerId, model)
   );
 
   ipcMain.handle('models:checkActiveHealth', () =>
@@ -338,14 +391,6 @@ function registerIpcHandlers(): void {
       backend.jobsFlushChapterSummary(bookId, chapterNumber)
   );
 
-  ipcMain.handle('ai:analyzeParagraph', async (_event, payload) => {
-    return {
-      sceneId: payload?.sceneId,
-      spellingIssues: [],
-      conflicts: [],
-    };
-  });
-
   ipcMain.handle('ai:askLore', (_event, query: string, scope) =>
     backend.aiAskLore(query, scope)
   );
@@ -393,21 +438,31 @@ function registerIpcHandlers(): void {
   );
 }
 
-app.whenReady().then(() => {
-  registerIpcHandlers();
-  createWindow();
+if (gotSingleInstanceLock) {
+  app.whenReady().then(() => {
+    registerIpcHandlers();
+    createWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
   });
-});
+}
 
-app.on('will-quit', async () => {
-  if (backendClient) {
+app.on('before-quit', async (event) => {
+  if (isQuitting) return;
+  if (!backendClient) return;
+  event.preventDefault();
+  isQuitting = true;
+  try {
     await backendClient.dispose();
+  } catch {
+    // Ignore cleanup error during shutdown
+  } finally {
     backendClient = null;
+    app.quit();
   }
 });
 

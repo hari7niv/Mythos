@@ -15,6 +15,7 @@ const repo = new db_1.SqliteBookRepository(userDataPath);
 const modelsStore = new providers_1.ModelsConfigStore(userDataPath);
 const languageTool = new writing_1.LocalLanguageToolManager({ userDataPath });
 let secretsMap = {};
+let keychainAvailableFlag = true;
 process.on('exit', () => {
     void languageTool.stop();
 });
@@ -27,8 +28,15 @@ function getRoleProvider(roleName) {
     if (!providerCfg || !providerCfg.enabled)
         return null;
     return {
-        provider: (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly),
+        provider: (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly, {
+            trustedLanHosts: cfg.trustedLanHosts,
+            promptOnlyModels: modelsStore.getPromptOnlyModelsForProvider(providerCfg.id),
+            onStructuredOutputFallback: (pid, model) => {
+                modelsStore.recordStructuredOutputFallback(pid, model);
+            },
+        }),
         model: role.model,
+        roleConfig: role,
     };
 }
 const jobQueue = new jobQueue_1.JobQueue({
@@ -98,7 +106,13 @@ function buildProvider(providerId) {
     if (!providerCfg) {
         throw new Error(`Provider "${providerId}" not found.`);
     }
-    return (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly);
+    return (0, providers_1.createProviderInstance)(providerCfg, secretsMap[providerCfg.id] || null, cfg.localOnly, {
+        trustedLanHosts: cfg.trustedLanHosts,
+        promptOnlyModels: modelsStore.getPromptOnlyModelsForProvider(providerCfg.id),
+        onStructuredOutputFallback: (pid, model) => {
+            modelsStore.recordStructuredOutputFallback(pid, model);
+        },
+    });
 }
 async function dispatch(method, args) {
     switch (method) {
@@ -142,10 +156,13 @@ async function dispatch(method, args) {
         // Model Providers & Roles (secrets kept strictly in worker/main memory)
         case 'setSecrets': {
             secretsMap = { ...(args[0] || {}) };
+            if (typeof args[1] === 'boolean') {
+                keychainAvailableFlag = args[1];
+            }
             return { ok: true };
         }
         case 'modelsGetSettings': {
-            return modelsStore.toPublicState(modelsStore.readConfig(), secretsMap);
+            return modelsStore.toPublicState(modelsStore.readConfig(), secretsMap, keychainAvailableFlag);
         }
         case 'modelsSaveProvider': {
             const input = args[0];
@@ -158,19 +175,35 @@ async function dispatch(method, args) {
                 enabled: input.enabled,
             };
             const { config } = modelsStore.upsertProvider(sanitized);
-            return modelsStore.toPublicState(config, secretsMap);
+            void jobQueue.probeAndResumePausedBooks();
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
         case 'modelsDeleteProvider': {
             const config = modelsStore.deleteProvider(args[0]);
-            return modelsStore.toPublicState(config, secretsMap);
+            jobQueue.resumePausedBooks();
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
         case 'modelsSetLocalOnly': {
             const config = modelsStore.setLocalOnly(Boolean(args[0]));
-            return modelsStore.toPublicState(config, secretsMap);
+            void jobQueue.probeAndResumePausedBooks();
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+        }
+        case 'modelsSetTrustedLanHosts': {
+            const hosts = Array.isArray(args[0]) ? args[0] : [];
+            const config = modelsStore.setTrustedLanHosts(hosts);
+            void jobQueue.probeAndResumePausedBooks();
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+        }
+        case 'modelsSetOnboardingCompleted': {
+            const config = modelsStore.setOnboardingCompleted(Boolean(args[0]));
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
         case 'modelsAssignRole': {
             const config = modelsStore.assignRole(args[0], args[1]);
-            return modelsStore.toPublicState(config, secretsMap);
+            if (args[0] === 'extraction') {
+                jobQueue.resumePausedBooks();
+            }
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
         case 'modelsListModels': {
             const provider = buildProvider(args[0]);
@@ -178,7 +211,47 @@ async function dispatch(method, args) {
         }
         case 'modelsTestConnection': {
             const provider = buildProvider(args[0]);
-            return provider.health();
+            const res = await provider.health();
+            if (res.ok) {
+                void jobQueue.probeAndResumePausedBooks();
+            }
+            return res;
+        }
+        case 'modelsTestRole': {
+            const role = args[0];
+            const cfg = modelsStore.readConfig();
+            const roleCfg = cfg.roles[role];
+            const rp = getRoleProvider(role);
+            if (!rp) {
+                return (0, providers_1.testRoleAssignment)({
+                    role,
+                    provider: null,
+                    model: roleCfg?.model || '',
+                    roleConfig: roleCfg,
+                });
+            }
+            const promptOnlyModels = modelsStore.getPromptOnlyModelsForProvider(roleCfg.providerId);
+            return (0, providers_1.testRoleAssignment)({
+                role,
+                provider: rp.provider,
+                model: rp.model,
+                roleConfig: rp.roleConfig,
+                promptOnlyModels,
+            });
+        }
+        case 'modelsDetectLocalProviders': {
+            return (0, providers_1.detectLocalProviders)();
+        }
+        case 'modelsTestSampleExtraction': {
+            const providerId = args[0];
+            const model = args[1];
+            const cfg = modelsStore.readConfig();
+            const provider = buildProvider(providerId);
+            return (0, providers_1.runSampleExtractionTest)({
+                provider,
+                model,
+                roleConfig: cfg.roles.extraction,
+            });
         }
         case 'modelsCheckActiveHealth': {
             const cfg = modelsStore.readConfig();
@@ -193,7 +266,11 @@ async function dispatch(method, args) {
             }
             try {
                 const provider = buildProvider(targetId);
-                return await provider.health();
+                const res = await provider.health();
+                if (res.ok) {
+                    void jobQueue.probeAndResumePausedBooks();
+                }
+                return res;
             }
             catch (err) {
                 return {
@@ -333,6 +410,7 @@ async function dispatch(method, args) {
                     scope,
                     chatProvider: chatPair.provider,
                     chatModel: chatPair.model,
+                    roleConfig: chatPair.roleConfig,
                     embeddingsProvider: embeddingsPair?.provider ?? null,
                     embeddingsModel: embeddingsPair?.model,
                     onToken: (token) => {
@@ -476,6 +554,39 @@ async function dispatch(method, args) {
                 allowFragmentsInFiction: true,
             };
             return languageTool.ensureStatus(spellSettings);
+        }
+        case 'jobsResumeBooks': {
+            const bookIds = Array.isArray(args[0]) ? args[0] : [];
+            for (const id of bookIds) {
+                jobQueue.resumeBookQueue(id);
+            }
+            return { ok: true };
+        }
+        case 'shutdown': {
+            jobQueue.dispose();
+            await languageTool.stop();
+            try {
+                const index = repo.listBooks();
+                for (const b of index.books) {
+                    const fp = repo.bookFilePath(b.id);
+                    try {
+                        const db = (0, db_1.openBookDatabase)(fp);
+                        try {
+                            db.pragma('wal_checkpoint(TRUNCATE)');
+                        }
+                        finally {
+                            db.close();
+                        }
+                    }
+                    catch {
+                        // Skip unreadable DB on shutdown
+                    }
+                }
+            }
+            catch {
+                // Ignore book list errors on shutdown
+            }
+            return { ok: true };
         }
         default:
             throw new Error(`Unknown worker method: ${String(method)}`);

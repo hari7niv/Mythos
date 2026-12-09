@@ -1,18 +1,47 @@
 import type {
+  DetectedLocalProvider,
   ModelInfo,
   ModelRole,
   ModelsSettingsState,
   OllamaPullProgress,
+  OnboardingExtractionTestResult,
   ProviderConfigInput,
   ProviderConfigPublic,
   ProviderHealth,
   RoleAssignment,
+  RoleTestResult,
 } from '@/types/studio';
 
 function isLocalUrl(url: string): boolean {
   try {
     const h = new URL(url).hostname.toLowerCase();
     return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeTrustedLanHost(entry: string): string {
+  return entry
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .toLowerCase();
+}
+
+export function isTrustedLanEndpoint(
+  url: string,
+  trustedLanHosts: string[] = []
+): boolean {
+  if (!trustedLanHosts || trustedLanHosts.length === 0) return false;
+  try {
+    const parsed = new URL(url);
+    const hostname = parsed.hostname.toLowerCase();
+    const hostWithPort = parsed.host.toLowerCase();
+    return trustedLanHosts.some((raw) => {
+      const normalized = normalizeTrustedLanHost(raw);
+      return Boolean(normalized) && (normalized === hostname || normalized === hostWithPort);
+    });
   } catch {
     return false;
   }
@@ -28,23 +57,49 @@ function maskKey(key: string): string {
 class MemoryModelsService {
   private state: ModelsSettingsState = {
     localOnly: true,
-    providers: [
-      {
-        id: 'ollama-local',
-        name: 'Ollama (Local)',
-        type: 'ollama',
-        baseUrl: 'http://127.0.0.1:11434',
-        hasApiKey: false,
-        maskedApiKey: null,
-        enabled: true,
-      },
-    ],
+    trustedLanHosts: [],
+    onboardingCompleted: false,
+    keychainAvailable: true,
+    providers: [],
     roles: {
-      extraction: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-      verification: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-      askStory: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-      embeddings: { providerId: 'ollama-local', model: 'nomic-embed-text' },
+      extraction: {
+        providerId: '',
+        model: '',
+        contextLength: 8192,
+        maxOutputTokens: 1500,
+        temperature: 0.1,
+        requestTimeoutMs: 45000,
+        structuredOutputMode: 'auto',
+        keepAlive: '30m',
+      },
+      verification: {
+        providerId: '',
+        model: '',
+        contextLength: 8192,
+        maxOutputTokens: 1500,
+        temperature: 0.1,
+        requestTimeoutMs: 45000,
+        structuredOutputMode: 'auto',
+        keepAlive: '30m',
+      },
+      askStory: {
+        providerId: '',
+        model: '',
+        contextLength: 8192,
+        maxOutputTokens: 1500,
+        temperature: 0.2,
+        requestTimeoutMs: 60000,
+        structuredOutputMode: 'auto',
+        keepAlive: '30m',
+      },
+      embeddings: {
+        providerId: '',
+        model: '',
+        contextLength: 8192,
+        requestTimeoutMs: 30000,
+      },
     },
+    structuredOutputWarnings: {},
   };
 
   getSettings(): ModelsSettingsState {
@@ -81,10 +136,9 @@ class MemoryModelsService {
 
   deleteProvider(providerId: string): ModelsSettingsState {
     this.state.providers = this.state.providers.filter((p) => p.id !== providerId);
-    const fallback = this.state.providers[0]?.id || '';
     (Object.keys(this.state.roles) as ModelRole[]).forEach((r) => {
       if (this.state.roles[r].providerId === providerId) {
-        this.state.roles[r] = { ...this.state.roles[r], providerId: fallback };
+        this.state.roles[r] = { ...this.state.roles[r], providerId: '', model: '' };
       }
     });
     return this.getSettings();
@@ -92,6 +146,18 @@ class MemoryModelsService {
 
   setLocalOnly(localOnly: boolean): ModelsSettingsState {
     this.state.localOnly = localOnly;
+    return this.getSettings();
+  }
+
+  setTrustedLanHosts(hosts: string[]): ModelsSettingsState {
+    this.state.trustedLanHosts = Array.from(
+      new Set(hosts.map((h) => normalizeTrustedLanHost(h)).filter(Boolean))
+    );
+    return this.getSettings();
+  }
+
+  setOnboardingCompleted(completed: boolean): ModelsSettingsState {
+    this.state.onboardingCompleted = completed;
     return this.getSettings();
   }
 
@@ -111,7 +177,11 @@ class MemoryModelsService {
         checkedAt: new Date().toISOString(),
       };
     }
-    if (this.state.localOnly && !isLocalUrl(prov.baseUrl)) {
+    if (
+      this.state.localOnly &&
+      !isLocalUrl(prov.baseUrl) &&
+      !isTrustedLanEndpoint(prov.baseUrl, this.state.trustedLanHosts)
+    ) {
       return {
         ok: false,
         providerId,
@@ -161,6 +231,20 @@ export const modelsBridge = {
     return memoryModels.setLocalOnly(localOnly);
   },
 
+  async setTrustedLanHosts(hosts: string[]): Promise<ModelsSettingsState> {
+    if (window.electronAPI?.models?.setTrustedLanHosts) {
+      return window.electronAPI.models.setTrustedLanHosts(hosts);
+    }
+    return memoryModels.setTrustedLanHosts(hosts);
+  },
+
+  async setOnboardingCompleted(completed: boolean): Promise<ModelsSettingsState> {
+    if (window.electronAPI?.models?.setOnboardingCompleted) {
+      return window.electronAPI.models.setOnboardingCompleted(completed);
+    }
+    return memoryModels.setOnboardingCompleted(completed);
+  },
+
   async assignRole(
     role: ModelRole,
     assignment: RoleAssignment
@@ -183,6 +267,42 @@ export const modelsBridge = {
       return window.electronAPI.models.testConnection(providerId);
     }
     return memoryModels.testConnection(providerId);
+  },
+
+  async testRole(role: ModelRole): Promise<RoleTestResult> {
+    if (window.electronAPI?.models?.testRole) {
+      return window.electronAPI.models.testRole(role);
+    }
+    return {
+      role,
+      ok: false,
+      latencyMs: 0,
+      message: 'Electron backend unavailable in browser preview.',
+    };
+  },
+
+  async detectLocalProviders(): Promise<DetectedLocalProvider[]> {
+    if (window.electronAPI?.models?.detectLocalProviders) {
+      return window.electronAPI.models.detectLocalProviders();
+    }
+    return [];
+  },
+
+  async testSampleExtraction(
+    providerId: string,
+    model: string
+  ): Promise<OnboardingExtractionTestResult> {
+    if (window.electronAPI?.models?.testSampleExtraction) {
+      return window.electronAPI.models.testSampleExtraction(providerId, model);
+    }
+    return {
+      ok: false,
+      latencyMs: 0,
+      sampleParagraph: '',
+      facts: [],
+      entities: [],
+      error: 'Electron backend unavailable in browser preview.',
+    };
   },
 
   async checkActiveHealth(): Promise<ProviderHealth> {

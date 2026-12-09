@@ -7,6 +7,7 @@ import type {
   CanonConflict,
   CreateBookInput,
   DerivedRelationshipGraph,
+  DetectedLocalProvider,
   EntityDossier,
   EntityStateSnapshot,
   ExportBookResult,
@@ -21,11 +22,13 @@ import type {
   ModelRole,
   ModelsSettingsState,
   OllamaPullProgress,
+  OnboardingExtractionTestResult,
   ProjectDeltaPayload,
   ProjectPayload,
   ProviderConfigInput,
   ProviderHealth,
   RoleAssignment,
+  RoleTestResult,
   SceneItem,
   SceneTimeMode,
   SceneTimeSuggestion,
@@ -38,6 +41,7 @@ import type {
   TimelineFilterState,
   TimelineOrderMode,
   UpsertFactInput,
+  WorkerStatusEvent,
 } from '../../src/types/studio';
 import type { FtsSearchHit } from './db';
 import type {
@@ -47,12 +51,42 @@ import type {
   WorkerResponse,
 } from './worker';
 
+export interface BackendClientOptions {
+  callTimeoutMs?: number;
+  maxRestarts?: number;
+  restartBaseDelayMs?: number;
+}
+
+const STREAMING_OR_LONG_METHODS = new Set<WorkerMethod>([
+  'aiAskLore',
+  'modelsPullOllamaModel',
+  'writingRecheckScene',
+  'shutdown',
+]);
+
 export class BackendClient {
-  private worker: Worker;
+  private readonly userDataPath: string;
+  private readonly scriptPath: string;
+  private readonly callTimeoutMs: number;
+  private readonly maxRestarts: number;
+  private readonly restartBaseDelayMs: number;
+  private worker!: Worker;
+  private workerAlive = false;
   private nextId = 1;
+  private disposed = false;
+  private restartAttempts = 0;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private healthyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private secrets: Record<string, string> = {};
+  private keychainAvailable = true;
+  private activeBookIds = new Set<string>();
   private pending = new Map<
     number,
-    { resolve: (val: any) => void; reject: (err: Error) => void }
+    {
+      resolve: (val: any) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout> | null;
+    }
   >();
   private pullListeners = new Set<(progress: OllamaPullProgress) => void>();
   private jobStatusListeners = new Set<(snapshot: JobQueueSnapshot) => void>();
@@ -72,14 +106,42 @@ export class BackendClient {
   private writingIssuesListeners = new Set<
     (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
   >();
+  private workerStatusListeners = new Set<(status: WorkerStatusEvent) => void>();
 
-  constructor(userDataPath: string, workerScriptPath?: string) {
-    const scriptPath = workerScriptPath || path.join(__dirname, 'worker.js');
-    this.worker = new Worker(scriptPath, {
-      workerData: { userDataPath },
+  constructor(
+    userDataPath: string,
+    workerScriptPath?: string,
+    options?: BackendClientOptions
+  ) {
+    this.userDataPath = userDataPath;
+    this.scriptPath = workerScriptPath || path.join(__dirname, 'worker.js');
+    this.callTimeoutMs = options?.callTimeoutMs ?? 30_000;
+    this.maxRestarts = options?.maxRestarts ?? 5;
+    this.restartBaseDelayMs = options?.restartBaseDelayMs ?? 500;
+    this.spawnWorker();
+  }
+
+  private emitWorkerStatus(status: WorkerStatusEvent): void {
+    this.workerStatusListeners.forEach((cb) => cb(status));
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [, entry] of this.pending) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private spawnWorker(): void {
+    const w = new Worker(this.scriptPath, {
+      workerData: { userDataPath: this.userDataPath },
     });
+    this.worker = w;
+    this.workerAlive = true;
 
-    this.worker.on('message', (msg: WorkerResponse | WorkerEvent) => {
+    w.on('message', (msg: WorkerResponse | WorkerEvent) => {
+      if (w !== this.worker) return;
       if (msg.type === 'event') {
         if (msg.channel === 'models:pullProgress') {
           this.pullListeners.forEach((cb) => cb(msg.payload));
@@ -104,6 +166,7 @@ export class BackendClient {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
+      if (entry.timer) clearTimeout(entry.timer);
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
@@ -111,21 +174,134 @@ export class BackendClient {
       }
     });
 
-    this.worker.on('error', (err) => {
-      for (const [, entry] of this.pending) {
-        entry.reject(err);
+    const handleCrash = (reason: string) => {
+      if (w !== this.worker) return;
+      this.workerAlive = false;
+      if (this.healthyResetTimer) {
+        clearTimeout(this.healthyResetTimer);
+        this.healthyResetTimer = null;
       }
-      this.pending.clear();
+      this.rejectAllPending(new Error(reason));
+      if (this.disposed) return;
+
+      if (this.restartAttempts >= this.maxRestarts) {
+        this.emitWorkerStatus({
+          state: 'failed',
+          attempt: this.restartAttempts,
+          maxAttempts: this.maxRestarts,
+          message:
+            'Background engine stopped repeatedly and could not restart. Please restart Mythos.',
+          fatal: true,
+        });
+        return;
+      }
+
+      this.restartAttempts += 1;
+      const attempt = this.restartAttempts;
+      const delayMs = Math.min(
+        16_000,
+        this.restartBaseDelayMs * Math.pow(2, attempt - 1)
+      );
+
+      this.emitWorkerStatus({
+        state: 'restarting',
+        attempt,
+        maxAttempts: this.maxRestarts,
+        message: `Restarting background engine (${attempt}/${this.maxRestarts})…`,
+      });
+
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (this.disposed) return;
+        this.spawnWorker();
+        void this.recoverAfterRestart(attempt);
+      }, delayMs);
+    };
+
+    w.on('error', (err) => {
+      handleCrash(
+        `Background worker error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    });
+
+    w.on('exit', (code) => {
+      if (w === this.worker) {
+        this.workerAlive = false;
+      }
+      if (this.disposed) {
+        this.rejectAllPending(new Error('Background worker shut down.'));
+        return;
+      }
+      handleCrash(`Background worker exited unexpectedly (code ${code}).`);
+    });
+  }
+
+  private async recoverAfterRestart(attempt: number): Promise<void> {
+    try {
+      await this.callWithTimeout(
+        'setSecrets',
+        5000,
+        this.secrets,
+        this.keychainAvailable
+      );
+      if (this.activeBookIds.size > 0) {
+        await this.callWithTimeout(
+          'jobsResumeBooks',
+          5000,
+          Array.from(this.activeBookIds)
+        );
+      }
+      this.emitWorkerStatus({
+        state: 'restarted',
+        attempt,
+        maxAttempts: this.maxRestarts,
+        message: 'Background engine restarted',
+      });
+      const graceMs = Math.max(1000, this.restartBaseDelayMs * 4);
+      this.healthyResetTimer = setTimeout(() => {
+        this.healthyResetTimer = null;
+        this.restartAttempts = 0;
+      }, graceMs);
+    } catch {
+      // If recovery fails, exit/error handler or next call will report
+    }
+  }
+
+  private callWithTimeout<T>(
+    method: WorkerMethod,
+    timeoutMs: number | null,
+    ...args: unknown[]
+  ): Promise<T> {
+    if (this.disposed && method !== 'shutdown') {
+      return Promise.reject(new Error('Background worker is disposed.'));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      if (timeoutMs !== null && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          reject(new Error(`Worker call "${method}" timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        const req: WorkerRequest = { id, method, args };
+        this.worker.postMessage(req);
+      } catch (err) {
+        this.pending.delete(id);
+        if (timer) clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   private call<T>(method: WorkerMethod, ...args: unknown[]): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      const req: WorkerRequest = { id, method, args };
-      this.worker.postMessage(req);
-    });
+    const timeout = STREAMING_OR_LONG_METHODS.has(method)
+      ? null
+      : this.callTimeoutMs;
+    return this.callWithTimeout<T>(method, timeout, ...args);
   }
 
   onPullProgress(cb: (progress: OllamaPullProgress) => void): () => void {
@@ -190,8 +366,24 @@ export class BackendClient {
     };
   }
 
-  setSecrets(secrets: Record<string, string>): Promise<{ ok: boolean }> {
-    return this.call<{ ok: boolean }>('setSecrets', secrets);
+  onWorkerStatus(cb: (status: WorkerStatusEvent) => void): () => void {
+    this.workerStatusListeners.add(cb);
+    return () => {
+      this.workerStatusListeners.delete(cb);
+    };
+  }
+
+  setSecrets(
+    secrets: Record<string, string>,
+    keychainAvailable = true
+  ): Promise<{ ok: boolean }> {
+    this.secrets = { ...(secrets || {}) };
+    this.keychainAvailable = keychainAvailable;
+    return this.call<{ ok: boolean }>(
+      'setSecrets',
+      this.secrets,
+      this.keychainAvailable
+    );
   }
 
   listBooks(): Promise<LibraryIndex> {
@@ -199,10 +391,14 @@ export class BackendClient {
   }
 
   createBook(input: CreateBookInput): Promise<BookRecord> {
-    return this.call<BookRecord>('createBook', input);
+    return this.call<BookRecord>('createBook', input).then((b) => {
+      if (b?.id) this.activeBookIds.add(b.id);
+      return b;
+    });
   }
 
   openBook(bookId: string): Promise<BookRecord | null> {
+    this.activeBookIds.add(bookId);
     return this.call<BookRecord | null>('openBook', bookId);
   }
 
@@ -222,6 +418,7 @@ export class BackendClient {
   }
 
   deleteBook(bookId: string): Promise<{ ok: boolean }> {
+    this.activeBookIds.delete(bookId);
     return this.call<{ ok: boolean }>('deleteBook', bookId);
   }
 
@@ -269,6 +466,17 @@ export class BackendClient {
     return this.call<ModelsSettingsState>('modelsSetLocalOnly', localOnly);
   }
 
+  modelsSetTrustedLanHosts(hosts: string[]): Promise<ModelsSettingsState> {
+    return this.call<ModelsSettingsState>('modelsSetTrustedLanHosts', hosts);
+  }
+
+  modelsSetOnboardingCompleted(completed: boolean): Promise<ModelsSettingsState> {
+    return this.call<ModelsSettingsState>(
+      'modelsSetOnboardingCompleted',
+      completed
+    );
+  }
+
   modelsAssignRole(
     role: ModelRole,
     assignment: RoleAssignment
@@ -282,6 +490,30 @@ export class BackendClient {
 
   modelsTestConnection(providerId: string): Promise<ProviderHealth> {
     return this.call<ProviderHealth>('modelsTestConnection', providerId);
+  }
+
+  modelsTestRole(role: ModelRole): Promise<RoleTestResult> {
+    return this.callWithTimeout<RoleTestResult>(
+      'modelsTestRole',
+      Math.max(this.callTimeoutMs, 60_000),
+      role
+    );
+  }
+
+  modelsDetectLocalProviders(): Promise<DetectedLocalProvider[]> {
+    return this.call<DetectedLocalProvider[]>('modelsDetectLocalProviders');
+  }
+
+  modelsTestSampleExtraction(
+    providerId: string,
+    model: string
+  ): Promise<OnboardingExtractionTestResult> {
+    return this.callWithTimeout<OnboardingExtractionTestResult>(
+      'modelsTestSampleExtraction',
+      Math.max(this.callTimeoutMs, 60_000),
+      providerId,
+      model
+    );
   }
 
   modelsCheckActiveHealth(): Promise<ProviderHealth> {
@@ -598,6 +830,24 @@ export class BackendClient {
   }
 
   async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    if (this.healthyResetTimer) {
+      clearTimeout(this.healthyResetTimer);
+      this.healthyResetTimer = null;
+    }
+    if (this.workerAlive) {
+      try {
+        await this.callWithTimeout('shutdown', 3000);
+      } catch {
+        // Proceed to terminate even if worker shutdown timed out
+      }
+    }
+    this.rejectAllPending(new Error('Background worker disposed.'));
     await this.worker.terminate();
   }
 }

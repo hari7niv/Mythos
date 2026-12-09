@@ -24,6 +24,7 @@ export class AnthropicProvider implements LLMProvider {
   readonly baseUrl: string;
   private readonly apiKey: string | null;
   private readonly localOnly: boolean;
+  private readonly trustedLanHosts: string[];
 
   constructor(params: {
     id: string;
@@ -31,12 +32,14 @@ export class AnthropicProvider implements LLMProvider {
     baseUrl?: string;
     apiKey?: string | null;
     localOnly: boolean;
+    trustedLanHosts?: string[];
   }) {
     this.id = params.id;
     this.name = params.name;
     this.baseUrl = normalizeBaseUrl(params.baseUrl || 'https://api.anthropic.com');
     this.apiKey = params.apiKey || null;
     this.localOnly = params.localOnly;
+    this.trustedLanHosts = params.trustedLanHosts || [];
   }
 
   private headers(): Record<string, string> {
@@ -71,7 +74,7 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
-    assertEndpointAllowed(this.baseUrl, this.localOnly);
+    assertEndpointAllowed(this.baseUrl, this.localOnly, this.trustedLanHosts);
     const res = await fetchWithTimeout(
       `${this.baseUrl}/v1/models`,
       { method: 'GET', headers: this.headers() },
@@ -101,7 +104,7 @@ export class AnthropicProvider implements LLMProvider {
     messages: ChatMessage[],
     opts?: GenerateOptions
   ): Promise<T | null> {
-    assertEndpointAllowed(this.baseUrl, this.localOnly);
+    assertEndpointAllowed(this.baseUrl, this.localOnly, this.trustedLanHosts);
     return generateValidatedJSON(
       schema,
       messages,
@@ -164,7 +167,7 @@ export class AnthropicProvider implements LLMProvider {
     opts?: ChatOptions,
     onToken?: (token: string) => void
   ): Promise<string> {
-    assertEndpointAllowed(this.baseUrl, this.localOnly);
+    assertEndpointAllowed(this.baseUrl, this.localOnly, this.trustedLanHosts);
     const streaming = Boolean(onToken);
     const split = this.splitMessages(messages);
 

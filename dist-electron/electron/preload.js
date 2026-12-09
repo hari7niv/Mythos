@@ -30,9 +30,14 @@ const electronAPI = {
         saveProvider: (input) => electron_1.ipcRenderer.invoke('models:saveProvider', input),
         deleteProvider: (providerId) => electron_1.ipcRenderer.invoke('models:deleteProvider', providerId),
         setLocalOnly: (localOnly) => electron_1.ipcRenderer.invoke('models:setLocalOnly', localOnly),
+        setTrustedLanHosts: (hosts) => electron_1.ipcRenderer.invoke('models:setTrustedLanHosts', hosts),
+        setOnboardingCompleted: (completed) => electron_1.ipcRenderer.invoke('models:setOnboardingCompleted', completed),
         assignRole: (role, assignment) => electron_1.ipcRenderer.invoke('models:assignRole', role, assignment),
         listModels: (providerId) => electron_1.ipcRenderer.invoke('models:listModels', providerId),
         testConnection: (providerId) => electron_1.ipcRenderer.invoke('models:testConnection', providerId),
+        testRole: (role) => electron_1.ipcRenderer.invoke('models:testRole', role),
+        detectLocalProviders: () => electron_1.ipcRenderer.invoke('models:detectLocalProviders'),
+        testSampleExtraction: (providerId, model) => electron_1.ipcRenderer.invoke('models:testSampleExtraction', providerId, model),
         checkActiveHealth: () => electron_1.ipcRenderer.invoke('models:checkActiveHealth'),
         pullOllamaModel: (providerId, model) => electron_1.ipcRenderer.invoke('models:pullOllamaModel', providerId, model),
         onPullProgress: (cb) => {
@@ -136,8 +141,16 @@ const electronAPI = {
             };
         },
     },
+    worker: {
+        onStatus: (cb) => {
+            const listener = (_event, status) => cb(status);
+            electron_1.ipcRenderer.on('worker:status', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('worker:status', listener);
+            };
+        },
+    },
     ai: {
-        analyzeParagraph: (payload) => electron_1.ipcRenderer.invoke('ai:analyzeParagraph', payload),
         askLore: (query, scope) => ipcMainFallback(query, scope),
         onAskStoryStream: (cb) => {
             const listener = (_event, chunk) => cb(chunk);

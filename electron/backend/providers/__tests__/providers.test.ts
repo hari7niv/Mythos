@@ -12,6 +12,7 @@ import {
   OllamaProvider,
   OpenAICompatibleProvider,
 } from '../index';
+import { fetchWithTimeout } from '../types';
 
 function startMockServer(
   handler: (
@@ -135,9 +136,11 @@ describe('LLM Providers, JSON Repair/Retry, Local-Only, and Secrets', () => {
       'nomic-embed-text',
     ]);
 
-    const jsonOut = await ollama.generateJSON(FactSchema, [
-      { role: 'user', content: 'Extract eye color' },
-    ]);
+    const jsonOut = await ollama.generateJSON(
+      FactSchema,
+      [{ role: 'user', content: 'Extract eye color' }],
+      { model: 'qwen2.5:7b-instruct' }
+    );
     expect(jsonOut).toEqual({ entity: 'Elena', value: 'Blue' });
     expect(chatCalls).toBe(1);
 
@@ -150,7 +153,7 @@ describe('LLM Providers, JSON Repair/Retry, Local-Only, and Secrets', () => {
     expect(chatOut).toBe('Blue eyes.');
     expect(tokens).toEqual(['Blue ', 'eyes.']);
 
-    const vecs = await ollama.embed(['hello']);
+    const vecs = await ollama.embed(['hello'], { model: 'nomic-embed-text' });
     expect(vecs).toEqual([[0.1, 0.2, 0.3]]);
 
     const progressEvents: number[] = [];
@@ -243,29 +246,33 @@ describe('LLM Providers, JSON Repair/Retry, Local-Only, and Secrets', () => {
     expect(seenAuth).toBe('Bearer sk-test-secret-1234');
 
     // Attempt 1 fails Zod -> Attempt 2 succeeds
-    const retried = await provider.generateJSON(FactSchema, [
-      { role: 'user', content: 'Extract' },
-    ]);
+    const retried = await provider.generateJSON(
+      FactSchema,
+      [{ role: 'user', content: 'Extract' }],
+      { model: 'local-llama' }
+    );
     expect(retried).toEqual({ entity: 'Elena', value: 'Blue' });
     expect(attempt).toBe(2);
 
     // Attempts 3 & 4 fail -> discarded (returns null)
-    const discarded = await provider.generateJSON(FactSchema, [
-      { role: 'user', content: 'Extract again' },
-    ]);
+    const discarded = await provider.generateJSON(
+      FactSchema,
+      [{ role: 'user', content: 'Extract again' }],
+      { model: 'local-llama' }
+    );
     expect(discarded).toBeNull();
     expect(attempt).toBe(4);
 
     const streamed: string[] = [];
     const chat = await provider.chat(
       [{ role: 'user', content: 'Hello' }],
-      undefined,
+      { model: 'local-llama' },
       (t) => streamed.push(t)
     );
     expect(chat).toBe('Hi there');
     expect(streamed).toEqual(['Hi ', 'there']);
 
-    const emb = await provider.embed(['test']);
+    const emb = await provider.embed(['test'], { model: 'local-embed' });
     expect(emb).toEqual([[0.9, 0.8]]);
   });
 
@@ -388,5 +395,117 @@ describe('LLM Providers, JSON Repair/Retry, Local-Only, and Secrets', () => {
     const cloudPublic = publicState.providers.find((p) => p.id === 'openai-cloud');
     expect(cloudPublic?.hasApiKey).toBe(true);
     expect(cloudPublic?.maskedApiKey).toBe('sk-••••9999');
+  });
+
+  it('fetchWithTimeout enforces idle timeout mid-stream and keeps external AbortSignal attached through body read', async () => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const srv = await startMockServer((req, _body, res) => {
+      if (req.url === '/stall-mid-stream') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { content: 'First ' }, done: false }) + '\n');
+        // Never ends and sends no more chunks -> triggers mid-stream idle timeout
+        return;
+      }
+
+      if (req.url === '/trickle-then-abort') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { content: 'One ' }, done: false }) + '\n');
+        const t = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write(JSON.stringify({ message: { content: 'Two ' }, done: false }) + '\n');
+          }
+        }, 60);
+        timers.push(t);
+        return;
+      }
+
+      if (req.url === '/slow-steady') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.write('A');
+        timers.push(
+          setTimeout(() => {
+            if (!res.writableEnded) res.write('B');
+          }, 60)
+        );
+        timers.push(
+          setTimeout(() => {
+            if (!res.writableEnded) res.write('C');
+          }, 120)
+        );
+        timers.push(
+          setTimeout(() => {
+            if (!res.writableEnded) res.end('D');
+          }, 180)
+        );
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+    closers.push(async () => {
+      timers.forEach((t) => clearTimeout(t));
+      await srv.close();
+    });
+
+    // 1. Mid-stream stall must reject with TimeoutError even though headers + chunk 1 arrived immediately
+    const ollama = new OllamaProvider({
+      id: 'ollama-stall',
+      name: 'Ollama Stall',
+      baseUrl: srv.url,
+      localOnly: true,
+    });
+    const receivedBeforeStall: string[] = [];
+    await expect(
+      fetchWithTimeout(`${srv.url}/stall-mid-stream`, { method: 'GET' }, 100).then(
+        async (res: Response) => {
+          const reader = res.body!.getReader();
+          const dec = new TextDecoder();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            receivedBeforeStall.push(dec.decode(value));
+          }
+        }
+      )
+    ).rejects.toThrow();
+    expect(receivedBeforeStall.length).toBe(1);
+
+    // 2. Steady stream with chunks every 60ms (< 150ms idle timeout) succeeds even though total > 150ms
+    const steadyRes = await fetchWithTimeout(
+      `${srv.url}/slow-steady`,
+      { method: 'GET' },
+      150
+    );
+    expect(await steadyRes.text()).toBe('ABCD');
+
+    // 3. External AbortSignal aborts an active stream after headers & chunk 1
+    const ac = new AbortController();
+    const tokens: string[] = [];
+    const abortTimer = setTimeout(() => ac.abort(new DOMException('User cancelled', 'AbortError')), 40);
+    timers.push(abortTimer);
+
+    await expect(
+      ollama
+        .chat([{ role: 'user', content: 'hi' }], { timeoutMs: 2000, signal: ac.signal }, (t) =>
+          tokens.push(t)
+        )
+        .catch(async (e) => {
+          throw e;
+        })
+    ).rejects.toThrow();
+
+    // Direct fetchWithTimeout check against trickle-then-abort ensures abort rejects mid-body
+    const ac2 = new AbortController();
+    const res2 = await fetchWithTimeout(
+      `${srv.url}/trickle-then-abort`,
+      { method: 'GET' },
+      2000,
+      ac2.signal
+    );
+    const r2 = res2.body!.getReader();
+    const first = await r2.read();
+    expect(first.done).toBe(false);
+    setTimeout(() => ac2.abort(new DOMException('Cancelled mid-stream', 'AbortError')), 25);
+    await expect(r2.read()).rejects.toThrow();
   });
 });

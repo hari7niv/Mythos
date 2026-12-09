@@ -1,6 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
-  AnalyzeParagraphPayload,
   AskStoryStreamChunk,
   AttributeRegistryConfig,
   BookRecord,
@@ -26,6 +25,7 @@ import type {
   TimelineFilterState,
   TimelineOrderMode,
   UpsertFactInput,
+  WorkerStatusEvent,
 } from '../src/types/studio';
 
 const electronAPI: ElectronAPI = {
@@ -62,12 +62,22 @@ const electronAPI: ElectronAPI = {
       ipcRenderer.invoke('models:deleteProvider', providerId),
     setLocalOnly: (localOnly: boolean) =>
       ipcRenderer.invoke('models:setLocalOnly', localOnly),
+    setTrustedLanHosts: (hosts: string[]) =>
+      ipcRenderer.invoke('models:setTrustedLanHosts', hosts),
+    setOnboardingCompleted: (completed: boolean) =>
+      ipcRenderer.invoke('models:setOnboardingCompleted', completed),
     assignRole: (role: ModelRole, assignment: RoleAssignment) =>
       ipcRenderer.invoke('models:assignRole', role, assignment),
     listModels: (providerId: string) =>
       ipcRenderer.invoke('models:listModels', providerId),
     testConnection: (providerId: string) =>
       ipcRenderer.invoke('models:testConnection', providerId),
+    testRole: (role: ModelRole) =>
+      ipcRenderer.invoke('models:testRole', role),
+    detectLocalProviders: () =>
+      ipcRenderer.invoke('models:detectLocalProviders'),
+    testSampleExtraction: (providerId: string, model: string) =>
+      ipcRenderer.invoke('models:testSampleExtraction', providerId, model),
     checkActiveHealth: () => ipcRenderer.invoke('models:checkActiveHealth'),
     pullOllamaModel: (providerId: string, model: string) =>
       ipcRenderer.invoke('models:pullOllamaModel', providerId, model),
@@ -235,9 +245,16 @@ const electronAPI: ElectronAPI = {
       };
     },
   },
+  worker: {
+    onStatus: (cb: (status: WorkerStatusEvent) => void) => {
+      const listener = (_event: unknown, status: WorkerStatusEvent) => cb(status);
+      ipcRenderer.on('worker:status', listener);
+      return () => {
+        ipcRenderer.removeListener('worker:status', listener);
+      };
+    },
+  },
   ai: {
-    analyzeParagraph: (payload: AnalyzeParagraphPayload) =>
-      ipcRenderer.invoke('ai:analyzeParagraph', payload),
     askLore: (query: string, scope: LoreQueryScope) =>
       ipcMainFallback(query, scope),
     onAskStoryStream: (cb: (chunk: AskStoryStreamChunk) => void) => {

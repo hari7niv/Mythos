@@ -3,7 +3,16 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SqliteBookRepository, openBookDatabase } from '../../db';
-import { JobQueue } from '../jobQueue';
+import type { LLMProvider } from '../../providers/types';
+import { JobQueue, type AnalyzeParagraphHandler } from '../jobQueue';
+
+const testStubAnalyzer: AnalyzeParagraphHandler = ({ db, payload }) => {
+  db.prepare(
+    `UPDATE paragraphs
+     SET analyzed_hash = ?, status = 'analyzed'
+     WHERE id = ? AND text_hash = ?`
+  ).run(payload.textHash, payload.paragraphId, payload.textHash);
+};
 
 describe('Paragraph Change Detection & Persistent JobQueue', () => {
   let tmpDir: string;
@@ -86,7 +95,7 @@ describe('Paragraph Change Detection & Persistent JobQueue', () => {
   });
 
   it('cascades deletion of removed paragraphs to facts, issues, events, and relationships', async () => {
-    const queue = new JobQueue({ repo });
+    const queue = new JobQueue({ repo, analyzeHandler: testStubAnalyzer });
 
     queue.syncParagraphs({
       bookId,
@@ -252,7 +261,7 @@ describe('Paragraph Change Detection & Persistent JobQueue', () => {
       db.close();
     }
 
-    const queue = new JobQueue({ repo });
+    const queue = new JobQueue({ repo, analyzeHandler: testStubAnalyzer });
     queue.resumeBookQueue(bookId);
     await queue.waitUntilIdle(bookId);
 
@@ -277,5 +286,109 @@ describe('Paragraph Change Detection & Persistent JobQueue', () => {
     expect(snap.pendingCount).toBe(0);
     expect(snap.runningCount).toBe(0);
     expect(snap.jobs.some((j) => j.status === 'completed')).toBe(true);
+  });
+
+  it('never marks paragraphs analyzed when no model is configured or model is unreachable, and auto-resumes when healthy', async () => {
+    // 1. No model configured -> pauses with 'no-model' and leaves paragraph pending
+    let configuredProvider: LLMProvider | null = null;
+    let serverReachable = false;
+    const snapshots: Array<{ pausedReason?: string | null; pausedMessage?: string | null }> = [];
+
+    const mockProvider: LLMProvider = {
+      id: 'mock-ext',
+      name: 'Mock',
+      type: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434',
+      listModels: async () => [{ id: 'm1', name: 'm1' }],
+      generateJSON: async (schema) => {
+        if (!serverReachable) {
+          throw new Error('connect ECONNREFUSED 127.0.0.1:11434');
+        }
+        return schema.parse({
+          entities_mentioned: [],
+          facts: [],
+          events: [],
+          relationships: [],
+          state_changes: [],
+        });
+      },
+      chat: async () => '',
+      embed: async () => [],
+      health: async () => ({
+        ok: serverReachable,
+        latencyMs: 1,
+        error: serverReachable ? undefined : 'ECONNREFUSED',
+        checkedAt: new Date().toISOString(),
+      }),
+    };
+
+    const queue = new JobQueue({
+      repo,
+      probeIntervalMs: 40,
+      getExtractionProvider: () =>
+        configuredProvider ? { provider: configuredProvider, model: 'm1' } : null,
+      onStatusChanged: (s) =>
+        snapshots.push({
+          pausedReason: s.pausedReason,
+          pausedMessage: s.pausedMessage,
+        }),
+    });
+
+    try {
+      queue.syncParagraphs({
+        bookId,
+        sceneId,
+        paragraphs: [{ pid: 'p_wait', idx: 1, text: 'Elena watched the tide.' }],
+      });
+      await queue.waitUntilIdle(bookId);
+
+      const snapNoModel = queue.getStatusSnapshot(bookId);
+      expect(snapNoModel.pendingCount).toBe(1);
+      expect(snapNoModel.pausedReason).toBe('no-model');
+      expect(snapNoModel.pausedMessage).toBe('No model configured');
+
+      const db1 = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        const p1 = db1
+          .prepare('SELECT analyzed_hash, status FROM paragraphs WHERE id = ?')
+          .get('p_wait') as { analyzed_hash: string | null; status: string };
+        expect(p1.analyzed_hash).toBeNull();
+        expect(p1.status).toBe('pending');
+      } finally {
+        db1.close();
+      }
+
+      // 2. Model configured but unreachable -> pauses with 'model-unreachable'
+      configuredProvider = mockProvider;
+      queue.resumePausedBooks();
+      await queue.waitUntilIdle(bookId);
+
+      const snapUnreachable = queue.getStatusSnapshot(bookId);
+      expect(snapUnreachable.pendingCount).toBe(1);
+      expect(snapUnreachable.pausedReason).toBe('model-unreachable');
+      expect(snapUnreachable.pausedMessage).toBe('Model unreachable');
+
+      // 3. Provider becomes healthy -> probe auto-resumes and completes paragraph
+      serverReachable = true;
+      await new Promise((r) => setTimeout(r, 150));
+      await queue.waitUntilIdle(bookId);
+
+      const snapDone = queue.getStatusSnapshot(bookId);
+      expect(snapDone.pendingCount).toBe(0);
+      expect(snapDone.pausedReason).toBeNull();
+
+      const db2 = openBookDatabase(repo.bookFilePath(bookId));
+      try {
+        const p2 = db2
+          .prepare('SELECT analyzed_hash, status FROM paragraphs WHERE id = ?')
+          .get('p_wait') as { analyzed_hash: string | null; status: string };
+        expect(p2.analyzed_hash).toBeTruthy();
+        expect(p2.status).toBe('analyzed');
+      } finally {
+        db2.close();
+      }
+    } finally {
+      queue.dispose();
+    }
   });
 });

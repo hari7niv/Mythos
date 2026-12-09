@@ -1,6 +1,4 @@
 import type {
-  AnalyzeParagraphPayload,
-  AnalyzeParagraphResult,
   AskStoryStreamChunk,
   CanonConflict,
   EntityRecord,
@@ -62,20 +60,6 @@ export const loreBridge = {
       return window.electronAPI.canon.onIssuesChanged(cb);
     }
     return () => {};
-  },
-
-  async analyzeParagraph(payload: AnalyzeParagraphPayload): Promise<AnalyzeParagraphResult> {
-    if (window.electronAPI?.ai?.analyzeParagraph) {
-      try {
-        const res = await window.electronAPI.ai.analyzeParagraph(payload);
-        if (res && (res.spellingIssues.length > 0 || res.conflicts.length > 0)) {
-          return res;
-        }
-      } catch {
-        // Fallback to local deterministic analyzer below
-      }
-    }
-    return { spellingIssues: [], conflicts: [] };
   },
 
   onAskStoryStream(cb: (chunk: AskStoryStreamChunk) => void): () => void {

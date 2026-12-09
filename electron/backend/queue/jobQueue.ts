@@ -10,6 +10,7 @@ import type {
   ProjectDeltaPayload,
   RelationshipCategory,
   RelationshipEdge,
+  RoleAssignment,
   SceneTimeMode,
   SceneTimeSuggestion,
   SpellGrammarSettings,
@@ -59,16 +60,6 @@ export type AnalyzeParagraphHandler = (params: {
   payload: AnalyzeJobPayload;
 }) => Promise<void> | void;
 
-const defaultStubAnalyzer: AnalyzeParagraphHandler = ({ db, payload }) => {
-  // Step 3 stub: verify paragraph still has matching text_hash, then mark analyzed_hash.
-  // Real LLM extraction + deterministic verification arrives in Step 5.
-  db.prepare(
-    `UPDATE paragraphs
-     SET analyzed_hash = ?, status = 'analyzed'
-     WHERE id = ? AND text_hash = ?`
-  ).run(payload.textHash, payload.paragraphId, payload.textHash);
-};
-
 export class JobQueue {
   private readonly repo: SqliteBookRepository;
   private readonly customAnalyzeHandler?: AnalyzeParagraphHandler;
@@ -93,20 +84,30 @@ export class JobQueue {
   private readonly getExtractionProvider?: () => {
     provider: LLMProvider;
     model: string;
+    roleConfig?: RoleAssignment;
   } | null;
   private readonly getVerificationProvider?: () => {
     provider: LLMProvider;
     model: string;
+    roleConfig?: RoleAssignment;
   } | null;
   private readonly getEmbeddingsProvider?: () => {
     provider: LLMProvider;
     model: string;
+    roleConfig?: RoleAssignment;
   } | null;
   private readonly getContradictionThreshold?: () => number;
   private readonly chapterIdleDelayMs: number;
+  private readonly probeIntervalMs: number;
   private readonly chapterTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly runningLoops = new Map<string, Promise<void>>();
   private readonly cancelledJobIds = new Set<string>();
+  private readonly trackedBooks = new Set<string>();
+  private readonly pausedByBook = new Map<
+    string,
+    { reason: 'no-model' | 'model-unreachable'; message: string }
+  >();
+  private unreachableProbeTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   constructor(params: {
@@ -133,17 +134,21 @@ export class JobQueue {
     getExtractionProvider?: () => {
       provider: LLMProvider;
       model: string;
+      roleConfig?: RoleAssignment;
     } | null;
     getVerificationProvider?: () => {
       provider: LLMProvider;
       model: string;
+      roleConfig?: RoleAssignment;
     } | null;
     getEmbeddingsProvider?: () => {
       provider: LLMProvider;
       model: string;
+      roleConfig?: RoleAssignment;
     } | null;
     getContradictionThreshold?: () => number;
     chapterIdleDelayMs?: number;
+    probeIntervalMs?: number;
   }) {
     this.repo = params.repo;
     this.customAnalyzeHandler = params.analyzeHandler;
@@ -160,6 +165,7 @@ export class JobQueue {
     this.getEmbeddingsProvider = params.getEmbeddingsProvider;
     this.getContradictionThreshold = params.getContradictionThreshold;
     this.chapterIdleDelayMs = params.chapterIdleDelayMs ?? 30_000;
+    this.probeIntervalMs = params.probeIntervalMs ?? 15_000;
   }
 
   private withDb<T>(bookId: string, fn: (db: Database.Database) => T): T {
@@ -255,16 +261,20 @@ export class JobQueue {
       )
       .all() as RawJobRow[];
 
+    const pause = this.pausedByBook.get(bookId);
     return {
       bookId,
       pendingCount: counts.pendingCount || 0,
       runningCount: counts.runningCount || 0,
       failedCount: counts.failedCount || 0,
+      pausedReason: pause?.reason ?? null,
+      pausedMessage: pause?.message ?? null,
       jobs: recentRows.map((r) => this.toJobSummary(r)),
     };
   }
 
   private emitSnapshot(bookId: string): JobQueueSnapshot {
+    this.trackedBooks.add(bookId);
     const snapshot = this.getStatusSnapshot(bookId);
     this.onStatusChanged?.(snapshot);
     return snapshot;
@@ -615,12 +625,162 @@ export class JobQueue {
       clearTimeout(timer);
     }
     this.chapterTimers.clear();
+    if (this.unreachableProbeTimer) {
+      clearInterval(this.unreachableProbeTimer);
+      this.unreachableProbeTimer = null;
+    }
+  }
+
+  private ensureReachabilityProbe(): void {
+    if (this.disposed || this.unreachableProbeTimer || this.probeIntervalMs <= 0) {
+      return;
+    }
+    this.unreachableProbeTimer = setInterval(() => {
+      void this.probeAndResumePausedBooks();
+    }, this.probeIntervalMs);
+  }
+
+  private stopReachabilityProbeIfIdle(): void {
+    const anyUnreachable = Array.from(this.pausedByBook.values()).some(
+      (p) => p.reason === 'model-unreachable'
+    );
+    if (!anyUnreachable && this.unreachableProbeTimer) {
+      clearInterval(this.unreachableProbeTimer);
+      this.unreachableProbeTimer = null;
+    }
+  }
+
+  async probeAndResumePausedBooks(): Promise<void> {
+    if (this.disposed) return;
+    const extractionPair = this.getExtractionProvider?.() || null;
+    if (!extractionPair) return;
+
+    try {
+      const h = await extractionPair.provider.health();
+      if (!h.ok) return;
+    } catch {
+      return;
+    }
+
+    this.resumePausedBooks();
+  }
+
+  resumePausedBooks(): void {
+    if (this.disposed) return;
+    const candidates = new Set<string>([
+      ...this.pausedByBook.keys(),
+      ...this.trackedBooks,
+    ]);
+    for (const bookId of candidates) {
+      this.pausedByBook.delete(bookId);
+      const snap = this.getStatusSnapshot(bookId);
+      if (snap.pendingCount > 0) {
+        this.emitSnapshot(bookId);
+        this.ensureRunning(bookId);
+      } else {
+        this.emitSnapshot(bookId);
+      }
+    }
+    this.stopReachabilityProbeIfIdle();
+  }
+
+  private async runWritingChecksForPendingParagraphs(bookId: string): Promise<void> {
+    const rows = this.withDb(bookId, (db) =>
+      db
+        .prepare(
+          `SELECT j.payload
+           FROM jobs j
+           WHERE j.type = 'analyze_paragraph' AND j.status = 'pending'
+           ORDER BY j.priority DESC, j.created_at ASC`
+        )
+        .all() as Array<{ payload: string }>
+    );
+
+    const spellSettings: SpellGrammarSettings =
+      this.getSpellGrammarSettings?.() ??
+      this.repo.getSettings().spellGrammar ?? {
+        dictionaryLocale: 'en-US',
+        languageToolEnabled: false,
+        allowFragmentsInFiction: true,
+      };
+
+    for (const row of rows) {
+      if (this.disposed) break;
+      let payload: AnalyzeJobPayload;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        continue;
+      }
+      try {
+        const paraTextRow = this.withDb(bookId, (db) =>
+          db
+            .prepare(
+              `SELECT text, text_hash AS textHash, idx FROM paragraphs WHERE id = ? AND text_hash = ?`
+            )
+            .get(payload.paragraphId, payload.textHash) as
+            | { text: string; textHash: string; idx: number }
+            | undefined
+        );
+        if (!paraTextRow) continue;
+
+        const updatedIssues = await this.withDbAsync(bookId, (db) =>
+          checkAndPersistParagraphWritingIssues({
+            db,
+            sceneId: payload.sceneId,
+            paragraphId: payload.paragraphId,
+            paragraphIndex: paraTextRow.idx,
+            text: paraTextRow.text,
+            sourceHash: paraTextRow.textHash,
+            settings: spellSettings,
+            languageTool: this.languageTool,
+          })
+        );
+        this.onWritingIssuesChanged?.({
+          bookId,
+          sceneId: payload.sceneId,
+          issues: updatedIssues,
+        });
+      } catch {
+        // Best-effort offline writing checks
+      }
+    }
   }
 
   private async processLoop(bookId: string): Promise<void> {
     while (!this.disposed) {
       const filePath = this.repo.bookFilePath(bookId);
       if (!fs.existsSync(filePath)) break;
+
+      const extractionPair = this.getExtractionProvider?.() || null;
+
+      // Never run or mark paragraphs analyzed when no extraction model is configured
+      if (
+        !this.customAnalyzeHandler &&
+        (!extractionPair || !extractionPair.model?.trim())
+      ) {
+        const hasPending = this.withDb(bookId, (db) => {
+          const row = db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'pending'`
+            )
+            .get() as { cnt: number };
+          return row.cnt > 0;
+        });
+        if (!hasPending) {
+          this.pausedByBook.delete(bookId);
+          this.stopReachabilityProbeIfIdle();
+          this.emitSnapshot(bookId);
+          break;
+        }
+        await this.runWritingChecksForPendingParagraphs(bookId);
+        this.pausedByBook.set(bookId, {
+          reason: 'no-model',
+          message: extractionPair ? 'Choose a model' : 'No model configured',
+        });
+        this.emitSnapshot(bookId);
+        break;
+      }
 
       const claimed = this.withDb(bookId, (db) => {
         const tx = db.transaction(() => {
@@ -650,12 +810,19 @@ export class JobQueue {
         return tx();
       });
 
-      if (!claimed) break;
+      if (!claimed) {
+        this.pausedByBook.delete(bookId);
+        this.stopReachabilityProbeIfIdle();
+        this.emitSnapshot(bookId);
+        break;
+      }
 
+      this.pausedByBook.delete(bookId);
+      this.stopReachabilityProbeIfIdle();
       this.emitSnapshot(bookId);
 
       try {
-        const extractionPair = this.getExtractionProvider?.() || null;
+        let unreachablePause = false;
 
         await this.withDbAsync(bookId, async (db) => {
           if (this.customAnalyzeHandler) {
@@ -676,7 +843,18 @@ export class JobQueue {
               paragraphIdx: claimed.payloadObj.paragraphIdx,
               textHash: claimed.payloadObj.textHash,
               registry,
+              roleConfig: extractionPair.roleConfig,
             });
+            if (!res.extracted) {
+              const health = await extractionPair.provider.health().catch(() => ({
+                ok: false,
+                error: 'Model unreachable',
+              }));
+              if (!health.ok) {
+                unreachablePause = true;
+                return;
+              }
+            }
             if (res.suggestedCreated > 0 && this.onSuggestedEntitiesChanged) {
               this.onSuggestedEntitiesChanged({
                 bookId,
@@ -808,15 +986,25 @@ export class JobQueue {
                 });
               }
             }
-          } else {
-            await defaultStubAnalyzer({
-              db,
-              bookId,
-              jobId: claimed.id,
-              payload: claimed.payloadObj,
-            });
           }
         });
+
+        // If the provider became unreachable, pause without marking paragraph analyzed
+        if (unreachablePause) {
+          this.withDb(bookId, (db) => {
+            db.prepare(
+              `UPDATE jobs SET status = 'pending', attempts = MAX(0, attempts - 1) WHERE id = ?`
+            ).run(claimed.id);
+          });
+          await this.runWritingChecksForPendingParagraphs(bookId);
+          this.pausedByBook.set(bookId, {
+            reason: 'model-unreachable',
+            message: 'Model unreachable',
+          });
+          this.ensureReachabilityProbe();
+          this.emitSnapshot(bookId);
+          break;
+        }
 
         // Run classify_scene_time on opening paragraphs (idx <= 2) when provider is available
         if (
@@ -932,6 +1120,27 @@ export class JobQueue {
         });
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
+        if (!this.cancelledJobIds.has(claimed.id) && !this.customAnalyzeHandler && extractionPair) {
+          const health = await extractionPair.provider
+            .health()
+            .catch(() => ({ ok: false }));
+          if (!health.ok) {
+            this.withDb(bookId, (db) => {
+              db.prepare(
+                `UPDATE jobs SET status = 'pending', attempts = MAX(0, attempts - 1) WHERE id = ?`
+              ).run(claimed.id);
+            });
+            await this.runWritingChecksForPendingParagraphs(bookId);
+            this.pausedByBook.set(bookId, {
+              reason: 'model-unreachable',
+              message: 'Model unreachable',
+            });
+            this.ensureReachabilityProbe();
+            this.emitSnapshot(bookId);
+            break;
+          }
+        }
+
         this.withDb(bookId, (db) => {
           if (this.cancelledJobIds.has(claimed.id)) {
             this.cancelledJobIds.delete(claimed.id);

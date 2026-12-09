@@ -14,12 +14,14 @@ class AnthropicProvider {
     baseUrl;
     apiKey;
     localOnly;
+    trustedLanHosts;
     constructor(params) {
         this.id = params.id;
         this.name = params.name;
         this.baseUrl = (0, types_1.normalizeBaseUrl)(params.baseUrl || 'https://api.anthropic.com');
         this.apiKey = params.apiKey || null;
         this.localOnly = params.localOnly;
+        this.trustedLanHosts = params.trustedLanHosts || [];
     }
     headers() {
         const h = {
@@ -47,7 +49,7 @@ class AnthropicProvider {
         };
     }
     async listModels(signal) {
-        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly);
+        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly, this.trustedLanHosts);
         const res = await (0, types_1.fetchWithTimeout)(`${this.baseUrl}/v1/models`, { method: 'GET', headers: this.headers() }, 8000, signal);
         if (res.status === 404) {
             return FALLBACK_ANTHROPIC_MODELS;
@@ -65,7 +67,7 @@ class AnthropicProvider {
         }));
     }
     async generateJSON(schema, messages, opts) {
-        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly);
+        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly, this.trustedLanHosts);
         return (0, jsonRepair_1.generateValidatedJSON)(schema, messages, async (msgs, jsonSchema, callOpts) => {
             const split = this.splitMessages(msgs);
             const res = await (0, types_1.fetchWithTimeout)(`${this.baseUrl}/v1/messages`, {
@@ -100,7 +102,7 @@ class AnthropicProvider {
         }, opts);
     }
     async chat(messages, opts, onToken) {
-        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly);
+        (0, types_1.assertEndpointAllowed)(this.baseUrl, this.localOnly, this.trustedLanHosts);
         const streaming = Boolean(onToken);
         const split = this.splitMessages(messages);
         const res = await (0, types_1.fetchWithTimeout)(`${this.baseUrl}/v1/messages`, {

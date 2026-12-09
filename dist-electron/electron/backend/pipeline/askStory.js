@@ -8,6 +8,7 @@ exports.retrieveAskStoryContext = retrieveAskStoryContext;
 exports.extractCitedParagraphIds = extractCitedParagraphIds;
 exports.answerAskStory = answerAskStory;
 const crypto_1 = __importDefault(require("crypto"));
+const contextPack_1 = require("./contextPack");
 const embeddings_1 = require("./embeddings");
 exports.NO_MANUSCRIPT_ANSWER = "I couldn't find that in your manuscript.";
 const STOP_WORDS = new Set([
@@ -306,15 +307,29 @@ async function answerAskStory(params) {
         retrieved.passages
             .map((p) => `[pid:${p.paragraphId} | Ch. ${p.chapterNumber} "${p.sceneTitle}", ¶${p.paragraphIndex}] ${p.text}`)
             .join('\n\n'));
+    const tokenBudget = (0, contextPack_1.computePromptTokenBudget)({
+        contextLength: params.roleConfig?.contextLength ?? 8192,
+        maxOutputTokens: params.roleConfig?.maxOutputTokens ?? 1500,
+        schemaTokens: 250,
+    });
+    const maxContextChars = Math.floor(tokenBudget * 3.5);
+    let userContent = `QUESTION: ${query}\n\n${contextLines.join('\n\n')}`;
+    if ((0, contextPack_1.estimateTokens)(userContent) > tokenBudget) {
+        userContent = userContent.slice(0, maxContextChars);
+    }
     const rawAnswer = await params.chatProvider.chat([
         { role: 'system', content: ASK_STORY_SYSTEM_PROMPT },
         {
             role: 'user',
-            content: `QUESTION: ${query}\n\n${contextLines.join('\n\n')}`,
+            content: userContent,
         },
     ], {
         model: params.chatModel,
-        temperature: 0.1,
+        temperature: params.roleConfig?.temperature ?? 0.1,
+        maxTokens: params.roleConfig?.maxOutputTokens ?? 1500,
+        contextLength: params.roleConfig?.contextLength ?? 8192,
+        timeoutMs: params.roleConfig?.requestTimeoutMs,
+        keepAlive: params.roleConfig?.keepAlive,
         signal: params.signal,
     }, params.onToken);
     // Validate cited paragraph IDs against SQLite (must exist AND satisfy chapter_number <= maxChapter)

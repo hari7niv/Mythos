@@ -9,6 +9,11 @@ const path_1 = __importDefault(require("path"));
 const vitest_1 = require("vitest");
 const db_1 = require("../../db");
 const jobQueue_1 = require("../jobQueue");
+const testStubAnalyzer = ({ db, payload }) => {
+    db.prepare(`UPDATE paragraphs
+     SET analyzed_hash = ?, status = 'analyzed'
+     WHERE id = ? AND text_hash = ?`).run(payload.textHash, payload.paragraphId, payload.textHash);
+};
 (0, vitest_1.describe)('Paragraph Change Detection & Persistent JobQueue', () => {
     let tmpDir;
     let repo;
@@ -80,7 +85,7 @@ const jobQueue_1 = require("../jobQueue");
         (0, vitest_1.expect)(processedOrder).toEqual(['p3']);
     });
     (0, vitest_1.it)('cascades deletion of removed paragraphs to facts, issues, events, and relationships', async () => {
-        const queue = new jobQueue_1.JobQueue({ repo });
+        const queue = new jobQueue_1.JobQueue({ repo, analyzeHandler: testStubAnalyzer });
         queue.syncParagraphs({
             bookId,
             sceneId,
@@ -212,7 +217,7 @@ const jobQueue_1 = require("../jobQueue");
         finally {
             db.close();
         }
-        const queue = new jobQueue_1.JobQueue({ repo });
+        const queue = new jobQueue_1.JobQueue({ repo, analyzeHandler: testStubAnalyzer });
         queue.resumeBookQueue(bookId);
         await queue.waitUntilIdle(bookId);
         const dbAfter = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
@@ -235,5 +240,99 @@ const jobQueue_1 = require("../jobQueue");
         (0, vitest_1.expect)(snap.pendingCount).toBe(0);
         (0, vitest_1.expect)(snap.runningCount).toBe(0);
         (0, vitest_1.expect)(snap.jobs.some((j) => j.status === 'completed')).toBe(true);
+    });
+    (0, vitest_1.it)('never marks paragraphs analyzed when no model is configured or model is unreachable, and auto-resumes when healthy', async () => {
+        // 1. No model configured -> pauses with 'no-model' and leaves paragraph pending
+        let configuredProvider = null;
+        let serverReachable = false;
+        const snapshots = [];
+        const mockProvider = {
+            id: 'mock-ext',
+            name: 'Mock',
+            type: 'ollama',
+            baseUrl: 'http://127.0.0.1:11434',
+            listModels: async () => [{ id: 'm1', name: 'm1' }],
+            generateJSON: async (schema) => {
+                if (!serverReachable) {
+                    throw new Error('connect ECONNREFUSED 127.0.0.1:11434');
+                }
+                return schema.parse({
+                    entities_mentioned: [],
+                    facts: [],
+                    events: [],
+                    relationships: [],
+                    state_changes: [],
+                });
+            },
+            chat: async () => '',
+            embed: async () => [],
+            health: async () => ({
+                ok: serverReachable,
+                latencyMs: 1,
+                error: serverReachable ? undefined : 'ECONNREFUSED',
+                checkedAt: new Date().toISOString(),
+            }),
+        };
+        const queue = new jobQueue_1.JobQueue({
+            repo,
+            probeIntervalMs: 40,
+            getExtractionProvider: () => configuredProvider ? { provider: configuredProvider, model: 'm1' } : null,
+            onStatusChanged: (s) => snapshots.push({
+                pausedReason: s.pausedReason,
+                pausedMessage: s.pausedMessage,
+            }),
+        });
+        try {
+            queue.syncParagraphs({
+                bookId,
+                sceneId,
+                paragraphs: [{ pid: 'p_wait', idx: 1, text: 'Elena watched the tide.' }],
+            });
+            await queue.waitUntilIdle(bookId);
+            const snapNoModel = queue.getStatusSnapshot(bookId);
+            (0, vitest_1.expect)(snapNoModel.pendingCount).toBe(1);
+            (0, vitest_1.expect)(snapNoModel.pausedReason).toBe('no-model');
+            (0, vitest_1.expect)(snapNoModel.pausedMessage).toBe('No model configured');
+            const db1 = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                const p1 = db1
+                    .prepare('SELECT analyzed_hash, status FROM paragraphs WHERE id = ?')
+                    .get('p_wait');
+                (0, vitest_1.expect)(p1.analyzed_hash).toBeNull();
+                (0, vitest_1.expect)(p1.status).toBe('pending');
+            }
+            finally {
+                db1.close();
+            }
+            // 2. Model configured but unreachable -> pauses with 'model-unreachable'
+            configuredProvider = mockProvider;
+            queue.resumePausedBooks();
+            await queue.waitUntilIdle(bookId);
+            const snapUnreachable = queue.getStatusSnapshot(bookId);
+            (0, vitest_1.expect)(snapUnreachable.pendingCount).toBe(1);
+            (0, vitest_1.expect)(snapUnreachable.pausedReason).toBe('model-unreachable');
+            (0, vitest_1.expect)(snapUnreachable.pausedMessage).toBe('Model unreachable');
+            // 3. Provider becomes healthy -> probe auto-resumes and completes paragraph
+            serverReachable = true;
+            await new Promise((r) => setTimeout(r, 150));
+            await queue.waitUntilIdle(bookId);
+            const snapDone = queue.getStatusSnapshot(bookId);
+            (0, vitest_1.expect)(snapDone.pendingCount).toBe(0);
+            (0, vitest_1.expect)(snapDone.pausedReason).toBeNull();
+            const db2 = (0, db_1.openBookDatabase)(repo.bookFilePath(bookId));
+            try {
+                const p2 = db2
+                    .prepare('SELECT analyzed_hash, status FROM paragraphs WHERE id = ?')
+                    .get('p_wait');
+                (0, vitest_1.expect)(p2.analyzed_hash).toBeTruthy();
+                (0, vitest_1.expect)(p2.status).toBe('analyzed');
+            }
+            finally {
+                db2.close();
+            }
+        }
+        finally {
+            queue.dispose();
+        }
     });
 });

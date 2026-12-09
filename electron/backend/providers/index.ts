@@ -1,11 +1,29 @@
 export { AnthropicProvider } from './anthropic';
+export { withProviderConcurrencyLock } from './concurrency';
 export {
+  ProviderClassifiedError,
+  classifyProviderError,
+  withTransientRetry,
+} from './errors';
+export {
+  createStreamThinkFilter,
   generateValidatedJSON,
   repairAndParseJson,
+  stripThinkingBlocks,
   zodToCleanJsonSchema,
   type RawJsonCaller,
 } from './jsonRepair';
 export { OllamaProvider } from './ollama';
+export {
+  DEFAULT_LMSTUDIO_LOOPBACK_URL,
+  DEFAULT_OLLAMA_LOOPBACK_URL,
+  SAMPLE_ONBOARDING_PARAGRAPH,
+  detectLocalProviders,
+  recommendEmbeddingModel,
+  recommendExtractionModel,
+  runSampleExtractionTest,
+  testRoleAssignment,
+} from './onboarding';
 export { OpenAICompatibleProvider } from './openaiCompatible';
 export {
   ModelsConfigStore,
@@ -16,8 +34,11 @@ export {
 export {
   LocalOnlyBlockedError,
   assertEndpointAllowed,
+  fetchWithTimeout,
   getHostFromUrl,
   isLocalhostUrl,
+  isTrustedLanHostUrl,
+  normalizeTrustedHostEntry,
   type ChatMessage,
   type ChatOptions,
   type EmbedOptions,

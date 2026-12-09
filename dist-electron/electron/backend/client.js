@@ -6,9 +6,28 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.BackendClient = void 0;
 const path_1 = __importDefault(require("path"));
 const worker_threads_1 = require("worker_threads");
+const STREAMING_OR_LONG_METHODS = new Set([
+    'aiAskLore',
+    'modelsPullOllamaModel',
+    'writingRecheckScene',
+    'shutdown',
+]);
 class BackendClient {
+    userDataPath;
+    scriptPath;
+    callTimeoutMs;
+    maxRestarts;
+    restartBaseDelayMs;
     worker;
+    workerAlive = false;
     nextId = 1;
+    disposed = false;
+    restartAttempts = 0;
+    restartTimer = null;
+    healthyResetTimer = null;
+    secrets = {};
+    keychainAvailable = true;
+    activeBookIds = new Set();
     pending = new Map();
     pullListeners = new Set();
     jobStatusListeners = new Set();
@@ -18,12 +37,35 @@ class BackendClient {
     projectDeltaListeners = new Set();
     askStoryStreamListeners = new Set();
     writingIssuesListeners = new Set();
-    constructor(userDataPath, workerScriptPath) {
-        const scriptPath = workerScriptPath || path_1.default.join(__dirname, 'worker.js');
-        this.worker = new worker_threads_1.Worker(scriptPath, {
-            workerData: { userDataPath },
+    workerStatusListeners = new Set();
+    constructor(userDataPath, workerScriptPath, options) {
+        this.userDataPath = userDataPath;
+        this.scriptPath = workerScriptPath || path_1.default.join(__dirname, 'worker.js');
+        this.callTimeoutMs = options?.callTimeoutMs ?? 30_000;
+        this.maxRestarts = options?.maxRestarts ?? 5;
+        this.restartBaseDelayMs = options?.restartBaseDelayMs ?? 500;
+        this.spawnWorker();
+    }
+    emitWorkerStatus(status) {
+        this.workerStatusListeners.forEach((cb) => cb(status));
+    }
+    rejectAllPending(err) {
+        for (const [, entry] of this.pending) {
+            if (entry.timer)
+                clearTimeout(entry.timer);
+            entry.reject(err);
+        }
+        this.pending.clear();
+    }
+    spawnWorker() {
+        const w = new worker_threads_1.Worker(this.scriptPath, {
+            workerData: { userDataPath: this.userDataPath },
         });
-        this.worker.on('message', (msg) => {
+        this.worker = w;
+        this.workerAlive = true;
+        w.on('message', (msg) => {
+            if (w !== this.worker)
+                return;
             if (msg.type === 'event') {
                 if (msg.channel === 'models:pullProgress') {
                     this.pullListeners.forEach((cb) => cb(msg.payload));
@@ -55,6 +97,8 @@ class BackendClient {
             if (!entry)
                 return;
             this.pending.delete(msg.id);
+            if (entry.timer)
+                clearTimeout(entry.timer);
             if (msg.ok) {
                 entry.resolve(msg.result);
             }
@@ -62,20 +106,113 @@ class BackendClient {
                 entry.reject(new Error(msg.error || 'Backend worker error'));
             }
         });
-        this.worker.on('error', (err) => {
-            for (const [, entry] of this.pending) {
-                entry.reject(err);
+        const handleCrash = (reason) => {
+            if (w !== this.worker)
+                return;
+            this.workerAlive = false;
+            if (this.healthyResetTimer) {
+                clearTimeout(this.healthyResetTimer);
+                this.healthyResetTimer = null;
             }
-            this.pending.clear();
+            this.rejectAllPending(new Error(reason));
+            if (this.disposed)
+                return;
+            if (this.restartAttempts >= this.maxRestarts) {
+                this.emitWorkerStatus({
+                    state: 'failed',
+                    attempt: this.restartAttempts,
+                    maxAttempts: this.maxRestarts,
+                    message: 'Background engine stopped repeatedly and could not restart. Please restart Mythos.',
+                    fatal: true,
+                });
+                return;
+            }
+            this.restartAttempts += 1;
+            const attempt = this.restartAttempts;
+            const delayMs = Math.min(16_000, this.restartBaseDelayMs * Math.pow(2, attempt - 1));
+            this.emitWorkerStatus({
+                state: 'restarting',
+                attempt,
+                maxAttempts: this.maxRestarts,
+                message: `Restarting background engine (${attempt}/${this.maxRestarts})…`,
+            });
+            this.restartTimer = setTimeout(() => {
+                this.restartTimer = null;
+                if (this.disposed)
+                    return;
+                this.spawnWorker();
+                void this.recoverAfterRestart(attempt);
+            }, delayMs);
+        };
+        w.on('error', (err) => {
+            handleCrash(`Background worker error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        w.on('exit', (code) => {
+            if (w === this.worker) {
+                this.workerAlive = false;
+            }
+            if (this.disposed) {
+                this.rejectAllPending(new Error('Background worker shut down.'));
+                return;
+            }
+            handleCrash(`Background worker exited unexpectedly (code ${code}).`);
+        });
+    }
+    async recoverAfterRestart(attempt) {
+        try {
+            await this.callWithTimeout('setSecrets', 5000, this.secrets, this.keychainAvailable);
+            if (this.activeBookIds.size > 0) {
+                await this.callWithTimeout('jobsResumeBooks', 5000, Array.from(this.activeBookIds));
+            }
+            this.emitWorkerStatus({
+                state: 'restarted',
+                attempt,
+                maxAttempts: this.maxRestarts,
+                message: 'Background engine restarted',
+            });
+            const graceMs = Math.max(1000, this.restartBaseDelayMs * 4);
+            this.healthyResetTimer = setTimeout(() => {
+                this.healthyResetTimer = null;
+                this.restartAttempts = 0;
+            }, graceMs);
+        }
+        catch {
+            // If recovery fails, exit/error handler or next call will report
+        }
+    }
+    callWithTimeout(method, timeoutMs, ...args) {
+        if (this.disposed && method !== 'shutdown') {
+            return Promise.reject(new Error('Background worker is disposed.'));
+        }
+        const id = this.nextId++;
+        return new Promise((resolve, reject) => {
+            let timer = null;
+            if (timeoutMs !== null && timeoutMs > 0) {
+                timer = setTimeout(() => {
+                    if (!this.pending.has(id))
+                        return;
+                    this.pending.delete(id);
+                    reject(new Error(`Worker call "${method}" timed out after ${timeoutMs}ms`));
+                }, timeoutMs);
+            }
+            this.pending.set(id, { resolve, reject, timer });
+            try {
+                const req = { id, method, args };
+                this.worker.postMessage(req);
+            }
+            catch (err) {
+                this.pending.delete(id);
+                if (timer)
+                    clearTimeout(timer);
+                reject(err instanceof Error ? err : new Error(String(err)));
+            }
         });
     }
     call(method, ...args) {
-        const id = this.nextId++;
-        return new Promise((resolve, reject) => {
-            this.pending.set(id, { resolve, reject });
-            const req = { id, method, args };
-            this.worker.postMessage(req);
-        });
+        const timeout = STREAMING_OR_LONG_METHODS.has(method)
+            ? null
+            : this.callTimeoutMs;
+        return this.callWithTimeout(method, timeout, ...args);
     }
     onPullProgress(cb) {
         this.pullListeners.add(cb);
@@ -125,16 +262,29 @@ class BackendClient {
             this.writingIssuesListeners.delete(cb);
         };
     }
-    setSecrets(secrets) {
-        return this.call('setSecrets', secrets);
+    onWorkerStatus(cb) {
+        this.workerStatusListeners.add(cb);
+        return () => {
+            this.workerStatusListeners.delete(cb);
+        };
+    }
+    setSecrets(secrets, keychainAvailable = true) {
+        this.secrets = { ...(secrets || {}) };
+        this.keychainAvailable = keychainAvailable;
+        return this.call('setSecrets', this.secrets, this.keychainAvailable);
     }
     listBooks() {
         return this.call('listBooks');
     }
     createBook(input) {
-        return this.call('createBook', input);
+        return this.call('createBook', input).then((b) => {
+            if (b?.id)
+                this.activeBookIds.add(b.id);
+            return b;
+        });
     }
     openBook(bookId) {
+        this.activeBookIds.add(bookId);
         return this.call('openBook', bookId);
     }
     saveBook(book) {
@@ -147,6 +297,7 @@ class BackendClient {
         return this.call('loadProject', bookId);
     }
     deleteBook(bookId) {
+        this.activeBookIds.delete(bookId);
         return this.call('deleteBook', bookId);
     }
     duplicateBook(bookId) {
@@ -179,6 +330,12 @@ class BackendClient {
     modelsSetLocalOnly(localOnly) {
         return this.call('modelsSetLocalOnly', localOnly);
     }
+    modelsSetTrustedLanHosts(hosts) {
+        return this.call('modelsSetTrustedLanHosts', hosts);
+    }
+    modelsSetOnboardingCompleted(completed) {
+        return this.call('modelsSetOnboardingCompleted', completed);
+    }
     modelsAssignRole(role, assignment) {
         return this.call('modelsAssignRole', role, assignment);
     }
@@ -187,6 +344,15 @@ class BackendClient {
     }
     modelsTestConnection(providerId) {
         return this.call('modelsTestConnection', providerId);
+    }
+    modelsTestRole(role) {
+        return this.callWithTimeout('modelsTestRole', Math.max(this.callTimeoutMs, 60_000), role);
+    }
+    modelsDetectLocalProviders() {
+        return this.call('modelsDetectLocalProviders');
+    }
+    modelsTestSampleExtraction(providerId, model) {
+        return this.callWithTimeout('modelsTestSampleExtraction', Math.max(this.callTimeoutMs, 60_000), providerId, model);
     }
     modelsCheckActiveHealth() {
         return this.call('modelsCheckActiveHealth');
@@ -297,6 +463,26 @@ class BackendClient {
         return this.call('writingGetLanguageToolStatus');
     }
     async dispose() {
+        if (this.disposed)
+            return;
+        this.disposed = true;
+        if (this.restartTimer) {
+            clearTimeout(this.restartTimer);
+            this.restartTimer = null;
+        }
+        if (this.healthyResetTimer) {
+            clearTimeout(this.healthyResetTimer);
+            this.healthyResetTimer = null;
+        }
+        if (this.workerAlive) {
+            try {
+                await this.callWithTimeout('shutdown', 3000);
+            }
+            catch {
+                // Proceed to terminate even if worker shutdown timed out
+            }
+        }
+        this.rejectAllPending(new Error('Background worker disposed.'));
         await this.worker.terminate();
     }
 }

@@ -4,6 +4,8 @@ import { z } from 'zod';
 import type {
   AttributeRegistryConfig,
   EntityCategory,
+  RoleAssignment,
+  StructuredOutputMode,
 } from '../../../src/types/studio';
 import { autoCloseVanishedIssuesForParagraph } from '../db/issues';
 import {
@@ -12,6 +14,7 @@ import {
   resolveCanonicalAttributeKey,
   upsertFact,
 } from '../facts';
+import { ProviderClassifiedError } from '../providers/errors';
 import type { LLMProvider } from '../providers/types';
 import { buildExtractionContextPack } from './contextPack';
 
@@ -145,10 +148,11 @@ export async function extractAndPersistParagraph(params: {
   paragraphIdx: number;
   textHash: string;
   registry?: AttributeRegistryConfig;
+  roleConfig?: Partial<RoleAssignment>;
   signal?: AbortSignal;
   logger?: (msg: string) => void;
 }): Promise<ExtractionRunResult> {
-  const { db, provider, model, sceneId, paragraphId, paragraphIdx, textHash } =
+  const { db, provider, model, sceneId, paragraphId, paragraphIdx, textHash, roleConfig } =
     params;
   const registry = params.registry || DEFAULT_ATTRIBUTE_REGISTRY;
 
@@ -171,25 +175,83 @@ export async function extractAndPersistParagraph(params: {
     };
   }
 
-  const contextPack = buildExtractionContextPack(
+  const initialCtxLen = roleConfig?.contextLength ?? 8192;
+  const maxOutTokens = roleConfig?.maxOutputTokens ?? 1500;
+  const temp = roleConfig?.temperature ?? 0.1;
+  const timeoutMs = roleConfig?.requestTimeoutMs;
+  const structuredOutputMode: StructuredOutputMode =
+    roleConfig?.structuredOutputMode ?? 'auto';
+  const keepAlive = roleConfig?.keepAlive;
+
+  let contextPack = buildExtractionContextPack(
     db,
     sceneId,
     paragraphIdx,
-    pRow.text
-  );
-
-  const rawOutput = await provider.generateJSON(
-    ExtractionOutputSchema,
-    [
-      { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
-      { role: 'user', content: contextPack.promptText },
-    ],
+    pRow.text,
     {
-      model,
-      temperature: 0.1,
-      signal: params.signal,
+      contextLength: initialCtxLen,
+      maxOutputTokens: maxOutTokens,
+      schemaTokens: 550,
     }
   );
+
+  let rawOutput: ExtractionOutput | null = null;
+  try {
+    rawOutput = await provider.generateJSON(
+      ExtractionOutputSchema,
+      [
+        { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+        { role: 'user', content: contextPack.promptText },
+      ],
+      {
+        model,
+        temperature: temp,
+        maxTokens: maxOutTokens,
+        contextLength: initialCtxLen,
+        timeoutMs,
+        structuredOutputMode,
+        keepAlive,
+        signal: params.signal,
+      }
+    );
+  } catch (err) {
+    if (
+      err instanceof ProviderClassifiedError &&
+      err.kind === 'context-overflow'
+    ) {
+      const smallerCtxLen = Math.max(1500, Math.floor(initialCtxLen * 0.5));
+      contextPack = buildExtractionContextPack(
+        db,
+        sceneId,
+        paragraphIdx,
+        pRow.text,
+        {
+          contextLength: smallerCtxLen,
+          maxOutputTokens: Math.min(maxOutTokens, 800),
+          schemaTokens: 550,
+        }
+      );
+      rawOutput = await provider.generateJSON(
+        ExtractionOutputSchema,
+        [
+          { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+          { role: 'user', content: contextPack.promptText },
+        ],
+        {
+          model,
+          temperature: temp,
+          maxTokens: Math.min(maxOutTokens, 800),
+          contextLength: smallerCtxLen,
+          timeoutMs,
+          structuredOutputMode,
+          keepAlive,
+          signal: params.signal,
+        }
+      );
+    } else {
+      throw err;
+    }
+  }
 
   if (!rawOutput) {
     return {

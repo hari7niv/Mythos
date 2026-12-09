@@ -12,7 +12,7 @@ import { maskApiKey } from '../secrets';
 import { AnthropicProvider } from './anthropic';
 import { OllamaProvider } from './ollama';
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import type { LLMProvider } from './types';
+import { normalizeTrustedHostEntry, type LLMProvider } from './types';
 
 export interface StoredProviderConfig {
   id: string;
@@ -24,33 +24,88 @@ export interface StoredProviderConfig {
 
 export interface StoredModelsConfig {
   localOnly: boolean;
+  trustedLanHosts: string[];
+  onboardingCompleted: boolean;
   providers: StoredProviderConfig[];
   roles: Record<ModelRole, RoleAssignment>;
+  structuredOutputWarnings?: Record<string, boolean>;
 }
 
 const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
   localOnly: true,
-  providers: [
-    {
-      id: 'ollama-local',
-      name: 'Ollama (Local)',
-      type: 'ollama',
-      baseUrl: 'http://127.0.0.1:11434',
-      enabled: true,
-    },
-  ],
+  trustedLanHosts: [],
+  onboardingCompleted: false,
+  providers: [],
   roles: {
-    extraction: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-    verification: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-    askStory: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-    embeddings: { providerId: 'ollama-local', model: 'nomic-embed-text' },
+    extraction: {
+      providerId: '',
+      model: '',
+      contextLength: 8192,
+      maxOutputTokens: 1500,
+      temperature: 0.1,
+      requestTimeoutMs: 45000,
+      structuredOutputMode: 'auto',
+      keepAlive: '30m',
+    },
+    verification: {
+      providerId: '',
+      model: '',
+      contextLength: 8192,
+      maxOutputTokens: 1500,
+      temperature: 0.1,
+      requestTimeoutMs: 45000,
+      structuredOutputMode: 'auto',
+      keepAlive: '30m',
+    },
+    askStory: {
+      providerId: '',
+      model: '',
+      contextLength: 8192,
+      maxOutputTokens: 1500,
+      temperature: 0.2,
+      requestTimeoutMs: 60000,
+      structuredOutputMode: 'auto',
+      keepAlive: '30m',
+    },
+    embeddings: {
+      providerId: '',
+      model: '',
+      contextLength: 8192,
+      requestTimeoutMs: 30000,
+    },
   },
+  structuredOutputWarnings: {},
 };
+
+function normalizeRoleAssignment(
+  role: ModelRole,
+  raw?: Partial<RoleAssignment>
+): RoleAssignment {
+  const def = DEFAULT_MODELS_CONFIG.roles[role];
+  return {
+    providerId: raw?.providerId ?? def.providerId,
+    model: raw?.model ?? def.model,
+    contextLength: raw?.contextLength ?? def.contextLength ?? 8192,
+    maxOutputTokens: raw?.maxOutputTokens ?? def.maxOutputTokens ?? 1500,
+    temperature: raw?.temperature ?? def.temperature ?? (role === 'askStory' ? 0.2 : 0.1),
+    requestTimeoutMs:
+      raw?.requestTimeoutMs ??
+      def.requestTimeoutMs ??
+      (role === 'askStory' ? 60000 : 45000),
+    structuredOutputMode: raw?.structuredOutputMode ?? def.structuredOutputMode ?? 'auto',
+    keepAlive: raw?.keepAlive ?? def.keepAlive ?? '30m',
+  };
+}
 
 export function createProviderInstance(
   config: StoredProviderConfig,
   apiKey: string | null | undefined,
-  localOnly: boolean
+  localOnly: boolean,
+  options?: {
+    trustedLanHosts?: string[];
+    promptOnlyModels?: Iterable<string>;
+    onStructuredOutputFallback?: (providerId: string, model: string) => void;
+  }
 ): LLMProvider {
   if (config.type === 'ollama') {
     return new OllamaProvider({
@@ -58,6 +113,7 @@ export function createProviderInstance(
       name: config.name,
       baseUrl: config.baseUrl,
       localOnly,
+      trustedLanHosts: options?.trustedLanHosts,
     });
   }
   if (config.type === 'anthropic') {
@@ -67,6 +123,7 @@ export function createProviderInstance(
       baseUrl: config.baseUrl,
       apiKey,
       localOnly,
+      trustedLanHosts: options?.trustedLanHosts,
     });
   }
   return new OpenAICompatibleProvider({
@@ -75,6 +132,9 @@ export function createProviderInstance(
     baseUrl: config.baseUrl,
     apiKey,
     localOnly,
+    trustedLanHosts: options?.trustedLanHosts,
+    promptOnlyModels: options?.promptOnlyModels,
+    onStructuredOutputFallback: options?.onStructuredOutputFallback,
   });
 }
 
@@ -91,14 +151,18 @@ export class ModelsConfigStore {
       const parsed = JSON.parse(raw) as Partial<StoredModelsConfig>;
       return {
         localOnly: parsed.localOnly ?? true,
-        providers:
-          parsed.providers && parsed.providers.length > 0
-            ? parsed.providers
-            : DEFAULT_MODELS_CONFIG.providers,
+        trustedLanHosts: Array.isArray(parsed.trustedLanHosts)
+          ? parsed.trustedLanHosts
+          : [],
+        onboardingCompleted: Boolean(parsed.onboardingCompleted),
+        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
         roles: {
-          ...DEFAULT_MODELS_CONFIG.roles,
-          ...(parsed.roles || {}),
+          extraction: normalizeRoleAssignment('extraction', parsed.roles?.extraction),
+          verification: normalizeRoleAssignment('verification', parsed.roles?.verification),
+          askStory: normalizeRoleAssignment('askStory', parsed.roles?.askStory),
+          embeddings: normalizeRoleAssignment('embeddings', parsed.roles?.embeddings),
         },
+        structuredOutputWarnings: parsed.structuredOutputWarnings || {},
       };
     } catch {
       return JSON.parse(JSON.stringify(DEFAULT_MODELS_CONFIG)) as StoredModelsConfig;
@@ -114,7 +178,8 @@ export class ModelsConfigStore {
 
   toPublicState(
     config: StoredModelsConfig,
-    secretsMap: Record<string, string>
+    secretsMap: Record<string, string>,
+    keychainAvailable = true
   ): ModelsSettingsState {
     const providers: ProviderConfigPublic[] = config.providers.map((p) => {
       const secret = secretsMap[p.id];
@@ -130,9 +195,47 @@ export class ModelsConfigStore {
     });
     return {
       localOnly: config.localOnly,
+      trustedLanHosts: config.trustedLanHosts || [],
+      onboardingCompleted: Boolean(config.onboardingCompleted),
+      keychainAvailable,
       providers,
       roles: config.roles,
+      structuredOutputWarnings: config.structuredOutputWarnings || {},
     };
+  }
+
+  setTrustedLanHosts(hosts: string[]): StoredModelsConfig {
+    const current = this.readConfig();
+    const cleaned = Array.from(
+      new Set(hosts.map((h) => normalizeTrustedHostEntry(h)).filter(Boolean))
+    );
+    current.trustedLanHosts = cleaned;
+    this.writeConfig(current);
+    return current;
+  }
+
+  setOnboardingCompleted(completed: boolean): StoredModelsConfig {
+    const current = this.readConfig();
+    current.onboardingCompleted = completed;
+    this.writeConfig(current);
+    return current;
+  }
+
+  getPromptOnlyModelsForProvider(providerId: string): string[] {
+    const cfg = this.readConfig();
+    const warnings = cfg.structuredOutputWarnings || {};
+    const prefix = `${providerId}::`;
+    return Object.entries(warnings)
+      .filter(([k, val]) => val && k.startsWith(prefix))
+      .map(([k]) => k.slice(prefix.length));
+  }
+
+  recordStructuredOutputFallback(providerId: string, model: string): void {
+    const current = this.readConfig();
+    const warnings = { ...(current.structuredOutputWarnings || {}) };
+    warnings[`${providerId}::${model}`] = true;
+    current.structuredOutputWarnings = warnings;
+    this.writeConfig(current);
   }
 
   upsertProvider(input: ProviderConfigInput): {
@@ -188,7 +291,17 @@ export class ModelsConfigStore {
 
   assignRole(role: ModelRole, assignment: RoleAssignment): StoredModelsConfig {
     const current = this.readConfig();
-    current.roles[role] = assignment;
+    current.roles[role] = normalizeRoleAssignment(role, assignment);
+    if (
+      assignment.structuredOutputMode === 'strict-schema' &&
+      assignment.providerId &&
+      assignment.model &&
+      current.structuredOutputWarnings
+    ) {
+      delete current.structuredOutputWarnings[
+        `${assignment.providerId}::${assignment.model}`
+      ];
+    }
     this.writeConfig(current);
     return current;
   }

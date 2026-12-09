@@ -1,5 +1,9 @@
 import type { z } from 'zod';
-import type { ModelInfo, ProviderHealth } from '../../../src/types/studio';
+import type {
+  ModelInfo,
+  ProviderHealth,
+  StructuredOutputMode,
+} from '../../../src/types/studio';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -10,7 +14,10 @@ export interface GenerateOptions {
   model?: string;
   temperature?: number;
   maxTokens?: number;
+  contextLength?: number;
   timeoutMs?: number;
+  structuredOutputMode?: StructuredOutputMode;
+  keepAlive?: string;
   signal?: AbortSignal;
 }
 
@@ -18,7 +25,9 @@ export interface ChatOptions {
   model?: string;
   temperature?: number;
   maxTokens?: number;
+  contextLength?: number;
   timeoutMs?: number;
+  keepAlive?: string;
   signal?: AbortSignal;
 }
 
@@ -51,7 +60,9 @@ export interface LLMProvider {
 
 export class LocalOnlyBlockedError extends Error {
   constructor(host: string) {
-    super(`Blocked by Local-Only mode: "${host}" is not a localhost endpoint.`);
+    super(
+      `Blocked by Local-only mode: "${host}" is not localhost or a trusted LAN host.`
+    );
     this.name = 'LocalOnlyBlockedError';
   }
 }
@@ -71,6 +82,32 @@ export function isLocalhostUrl(rawUrl: string): boolean {
   }
 }
 
+export function normalizeTrustedHostEntry(entry: string): string {
+  return entry
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .toLowerCase();
+}
+
+export function isTrustedLanHostUrl(
+  rawUrl: string,
+  trustedLanHosts: string[] = []
+): boolean {
+  if (!trustedLanHosts || trustedLanHosts.length === 0) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const hostname = parsed.hostname.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    return trustedLanHosts.some((raw) => {
+      const entry = normalizeTrustedHostEntry(raw);
+      return Boolean(entry) && (entry === host || entry === hostname);
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function getHostFromUrl(rawUrl: string): string {
   try {
     return new URL(rawUrl).host;
@@ -79,8 +116,16 @@ export function getHostFromUrl(rawUrl: string): string {
   }
 }
 
-export function assertEndpointAllowed(baseUrl: string, localOnly: boolean): void {
-  if (localOnly && !isLocalhostUrl(baseUrl)) {
+export function assertEndpointAllowed(
+  baseUrl: string,
+  localOnly: boolean,
+  trustedLanHosts: string[] = []
+): void {
+  if (
+    localOnly &&
+    !isLocalhostUrl(baseUrl) &&
+    !isTrustedLanHostUrl(baseUrl, trustedLanHosts)
+  ) {
     throw new LocalOnlyBlockedError(getHostFromUrl(baseUrl));
   }
 }
@@ -96,24 +141,125 @@ export async function fetchWithTimeout(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'));
-  }, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let settled = false;
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  };
+
+  const armIdleTimer = () => {
+    if (timer) clearTimeout(timer);
+    if (settled || timeoutMs <= 0) return;
+    timer = setTimeout(() => {
+      const err = new DOMException(
+        `Request timed out after ${timeoutMs}ms of inactivity`,
+        'TimeoutError'
+      );
+      controller.abort(err);
+      cleanup();
+    }, timeoutMs);
+  };
 
   const onExternalAbort = () => {
-    controller.abort(externalSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    controller.abort(
+      externalSignal?.reason ?? new DOMException('Aborted', 'AbortError')
+    );
+    cleanup();
   };
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  armIdleTimer();
+
+  let res: Response;
   try {
-    return await fetch(url, {
+    res = await fetch(url, {
       ...init,
       signal: controller.signal,
     });
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
+  } catch (err) {
+    cleanup();
+    throw err;
   }
+
+  if (!res.body || [204, 205, 304].includes(res.status)) {
+    cleanup();
+    return res;
+  }
+
+  // Headers received: reset idle timer and keep both idle timeout + external abort
+  // active until the entire response body/stream is consumed or cancelled.
+  armIdleTimer();
+  const sourceReader = res.body.getReader();
+
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      const onSignalAbort = () => {
+        const reason =
+          controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        cleanup();
+        try {
+          streamController.error(reason);
+        } catch {
+          // Stream may already be closed/errored
+        }
+        void sourceReader.cancel(reason).catch(() => {});
+      };
+
+      if (controller.signal.aborted) {
+        onSignalAbort();
+        return;
+      }
+      controller.signal.addEventListener('abort', onSignalAbort, { once: true });
+    },
+    async pull(streamController) {
+      if (controller.signal.aborted) {
+        const reason =
+          controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        cleanup();
+        streamController.error(reason);
+        return;
+      }
+      try {
+        const { value, done } = await sourceReader.read();
+        if (done) {
+          cleanup();
+          streamController.close();
+          return;
+        }
+        armIdleTimer();
+        streamController.enqueue(value);
+      } catch (err) {
+        cleanup();
+        if (controller.signal.aborted) {
+          streamController.error(controller.signal.reason ?? err);
+        } else {
+          streamController.error(err);
+        }
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      controller.abort(reason ?? new DOMException('Aborted', 'AbortError'));
+      try {
+        await sourceReader.cancel(reason);
+      } catch {
+        // Ignore cancel failure
+      }
+    },
+  });
+
+  return new Response(wrappedBody, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
 }
 
 export function normalizeBaseUrl(url: string): string {

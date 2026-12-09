@@ -11,6 +11,7 @@ const vitest_1 = require("vitest");
 const zod_1 = require("zod");
 const secrets_1 = require("../../secrets");
 const index_1 = require("../index");
+const types_1 = require("../types");
 function startMockServer(handler) {
     return new Promise((resolve) => {
         const server = http_1.default.createServer((req, res) => {
@@ -106,16 +107,14 @@ const FactSchema = zod_1.z.object({
             'qwen2.5:7b-instruct',
             'nomic-embed-text',
         ]);
-        const jsonOut = await ollama.generateJSON(FactSchema, [
-            { role: 'user', content: 'Extract eye color' },
-        ]);
+        const jsonOut = await ollama.generateJSON(FactSchema, [{ role: 'user', content: 'Extract eye color' }], { model: 'qwen2.5:7b-instruct' });
         (0, vitest_1.expect)(jsonOut).toEqual({ entity: 'Elena', value: 'Blue' });
         (0, vitest_1.expect)(chatCalls).toBe(1);
         const tokens = [];
         const chatOut = await ollama.chat([{ role: 'user', content: 'Say it' }], { model: 'qwen2.5:7b-instruct' }, (t) => tokens.push(t));
         (0, vitest_1.expect)(chatOut).toBe('Blue eyes.');
         (0, vitest_1.expect)(tokens).toEqual(['Blue ', 'eyes.']);
-        const vecs = await ollama.embed(['hello']);
+        const vecs = await ollama.embed(['hello'], { model: 'nomic-embed-text' });
         (0, vitest_1.expect)(vecs).toEqual([[0.1, 0.2, 0.3]]);
         const progressEvents = [];
         await ollama.pullModel('qwen2.5:7b-instruct', (p) => {
@@ -192,22 +191,18 @@ const FactSchema = zod_1.z.object({
         (0, vitest_1.expect)(models[0].id).toBe('local-llama');
         (0, vitest_1.expect)(seenAuth).toBe('Bearer sk-test-secret-1234');
         // Attempt 1 fails Zod -> Attempt 2 succeeds
-        const retried = await provider.generateJSON(FactSchema, [
-            { role: 'user', content: 'Extract' },
-        ]);
+        const retried = await provider.generateJSON(FactSchema, [{ role: 'user', content: 'Extract' }], { model: 'local-llama' });
         (0, vitest_1.expect)(retried).toEqual({ entity: 'Elena', value: 'Blue' });
         (0, vitest_1.expect)(attempt).toBe(2);
         // Attempts 3 & 4 fail -> discarded (returns null)
-        const discarded = await provider.generateJSON(FactSchema, [
-            { role: 'user', content: 'Extract again' },
-        ]);
+        const discarded = await provider.generateJSON(FactSchema, [{ role: 'user', content: 'Extract again' }], { model: 'local-llama' });
         (0, vitest_1.expect)(discarded).toBeNull();
         (0, vitest_1.expect)(attempt).toBe(4);
         const streamed = [];
-        const chat = await provider.chat([{ role: 'user', content: 'Hello' }], undefined, (t) => streamed.push(t));
+        const chat = await provider.chat([{ role: 'user', content: 'Hello' }], { model: 'local-llama' }, (t) => streamed.push(t));
         (0, vitest_1.expect)(chat).toBe('Hi there');
         (0, vitest_1.expect)(streamed).toEqual(['Hi ', 'there']);
-        const emb = await provider.embed(['test']);
+        const emb = await provider.embed(['test'], { model: 'local-embed' });
         (0, vitest_1.expect)(emb).toEqual([[0.9, 0.8]]);
     });
     (0, vitest_1.it)('AnthropicProvider: tool-use structured output, x-api-key header, and abort support', async () => {
@@ -302,5 +297,89 @@ const FactSchema = zod_1.z.object({
         const cloudPublic = publicState.providers.find((p) => p.id === 'openai-cloud');
         (0, vitest_1.expect)(cloudPublic?.hasApiKey).toBe(true);
         (0, vitest_1.expect)(cloudPublic?.maskedApiKey).toBe('sk-••••9999');
+    });
+    (0, vitest_1.it)('fetchWithTimeout enforces idle timeout mid-stream and keeps external AbortSignal attached through body read', async () => {
+        const timers = [];
+        const srv = await startMockServer((req, _body, res) => {
+            if (req.url === '/stall-mid-stream') {
+                res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+                res.write(JSON.stringify({ message: { content: 'First ' }, done: false }) + '\n');
+                // Never ends and sends no more chunks -> triggers mid-stream idle timeout
+                return;
+            }
+            if (req.url === '/trickle-then-abort') {
+                res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+                res.write(JSON.stringify({ message: { content: 'One ' }, done: false }) + '\n');
+                const t = setTimeout(() => {
+                    if (!res.writableEnded) {
+                        res.write(JSON.stringify({ message: { content: 'Two ' }, done: false }) + '\n');
+                    }
+                }, 60);
+                timers.push(t);
+                return;
+            }
+            if (req.url === '/slow-steady') {
+                res.writeHead(200, { 'Content-Type': 'text/plain' });
+                res.write('A');
+                timers.push(setTimeout(() => {
+                    if (!res.writableEnded)
+                        res.write('B');
+                }, 60));
+                timers.push(setTimeout(() => {
+                    if (!res.writableEnded)
+                        res.write('C');
+                }, 120));
+                timers.push(setTimeout(() => {
+                    if (!res.writableEnded)
+                        res.end('D');
+                }, 180));
+                return;
+            }
+            res.writeHead(404).end();
+        });
+        closers.push(async () => {
+            timers.forEach((t) => clearTimeout(t));
+            await srv.close();
+        });
+        // 1. Mid-stream stall must reject with TimeoutError even though headers + chunk 1 arrived immediately
+        const ollama = new index_1.OllamaProvider({
+            id: 'ollama-stall',
+            name: 'Ollama Stall',
+            baseUrl: srv.url,
+            localOnly: true,
+        });
+        const receivedBeforeStall = [];
+        await (0, vitest_1.expect)((0, types_1.fetchWithTimeout)(`${srv.url}/stall-mid-stream`, { method: 'GET' }, 100).then(async (res) => {
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done)
+                    break;
+                receivedBeforeStall.push(dec.decode(value));
+            }
+        })).rejects.toThrow();
+        (0, vitest_1.expect)(receivedBeforeStall.length).toBe(1);
+        // 2. Steady stream with chunks every 60ms (< 150ms idle timeout) succeeds even though total > 150ms
+        const steadyRes = await (0, types_1.fetchWithTimeout)(`${srv.url}/slow-steady`, { method: 'GET' }, 150);
+        (0, vitest_1.expect)(await steadyRes.text()).toBe('ABCD');
+        // 3. External AbortSignal aborts an active stream after headers & chunk 1
+        const ac = new AbortController();
+        const tokens = [];
+        const abortTimer = setTimeout(() => ac.abort(new DOMException('User cancelled', 'AbortError')), 40);
+        timers.push(abortTimer);
+        await (0, vitest_1.expect)(ollama
+            .chat([{ role: 'user', content: 'hi' }], { timeoutMs: 2000, signal: ac.signal }, (t) => tokens.push(t))
+            .catch(async (e) => {
+            throw e;
+        })).rejects.toThrow();
+        // Direct fetchWithTimeout check against trickle-then-abort ensures abort rejects mid-body
+        const ac2 = new AbortController();
+        const res2 = await (0, types_1.fetchWithTimeout)(`${srv.url}/trickle-then-abort`, { method: 'GET' }, 2000, ac2.signal);
+        const r2 = res2.body.getReader();
+        const first = await r2.read();
+        (0, vitest_1.expect)(first.done).toBe(false);
+        setTimeout(() => ac2.abort(new DOMException('Cancelled mid-stream', 'AbortError')), 25);
+        await (0, vitest_1.expect)(r2.read()).rejects.toThrow();
     });
 });

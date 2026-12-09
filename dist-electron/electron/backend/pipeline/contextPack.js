@@ -1,20 +1,27 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.estimateTokens = estimateTokens;
+exports.computePromptTokenBudget = computePromptTokenBudget;
 exports.buildExtractionContextPack = buildExtractionContextPack;
 const storyTime_1 = require("../db/storyTime");
 const summaries_1 = require("./summaries");
 const MAX_TOKENS_BUDGET = 2500;
-const CHARS_PER_TOKEN = 4;
-const MAX_CHARS_BUDGET = MAX_TOKENS_BUDGET * CHARS_PER_TOKEN; // 10,000 chars
+const CHARS_PER_TOKEN = 3.5;
 function estimateTokens(text) {
     return Math.ceil(text.length / CHARS_PER_TOKEN);
+}
+function computePromptTokenBudget(opts) {
+    const contextLength = opts?.contextLength ?? 8192;
+    const maxOutputTokens = opts?.maxOutputTokens ?? 1500;
+    const schemaTokens = opts?.schemaTokens ?? 550;
+    const available = Math.max(250, contextLength - maxOutputTokens - schemaTokens);
+    return Math.min(MAX_TOKENS_BUDGET, available);
 }
 /**
  * Builds a bounded (< ~2,500 tokens) context pack for extracting structured facts,
  * events, relationships, and state changes from a single target paragraph.
  */
-function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText) {
+function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText, budgetOpts) {
     const sceneRow = db
         .prepare(`SELECT id, chapter_id, title, chapter_number, story_time, time_mode,
               pov_entity_id, location_entity_id, cast_ids_json
@@ -120,57 +127,121 @@ function buildExtractionContextPack(db, sceneId, paragraphIdx, paragraphText) {
         povName,
         locationName,
     };
-    // Assemble compact prompt text strictly within ~2,500 tokens (10,000 chars)
-    const sections = [
-        `SCENE: Ch. ${sceneMeta.chapterNumber} "${sceneMeta.title}" | time_mode=${sceneMeta.timeMode} | story_time=${sceneMeta.storyTime}${povName ? ` | POV=${povName}` : ''}${locationName ? ` | Location=${locationName}` : ''}`,
-    ];
-    if (previousChapterEndStates.length > 0) {
-        sections.push(`PREVIOUS CHAPTERS END STATES (STORY ORDER):\n${previousChapterEndStates
-            .slice(-5)
-            .join('\n')
-            .slice(0, 1400)}`);
+    const tokenBudget = computePromptTokenBudget(budgetOpts);
+    const targetLower = paragraphText.toLowerCase();
+    const targetMentionedIds = new Set();
+    for (const ent of entityRoster) {
+        if (targetLower.includes(ent.name.toLowerCase()) ||
+            ent.aliases.some((a) => targetLower.includes(a.toLowerCase()))) {
+            targetMentionedIds.add(ent.id);
+        }
     }
-    if (chapterSummary) {
-        sections.push(`CHAPTER SUMMARY SO FAR: ${chapterSummary.slice(0, 600)}`);
+    let workingPrevParas = [...previousParagraphs];
+    let workingChapterSummary = chapterSummary;
+    let workingEndStates = [...previousChapterEndStates.slice(-5)];
+    let workingFacts = knownFactsSnapshot.map((s) => ({
+        ...s,
+        facts: [...s.facts],
+    }));
+    let workingRoster = [...entityRoster.slice(0, 30)];
+    const assemblePrompt = () => {
+        const sections = [
+            `SCENE: Ch. ${sceneMeta.chapterNumber} "${sceneMeta.title}" | time_mode=${sceneMeta.timeMode} | story_time=${sceneMeta.storyTime}${povName ? ` | POV=${povName}` : ''}${locationName ? ` | Location=${locationName}` : ''}`,
+        ];
+        if (workingEndStates.length > 0) {
+            sections.push(`PREVIOUS CHAPTERS END STATES (STORY ORDER):\n${workingEndStates
+                .join('\n')
+                .slice(0, 1400)}`);
+        }
+        if (workingChapterSummary) {
+            sections.push(`CHAPTER SUMMARY SO FAR: ${workingChapterSummary.slice(0, 600)}`);
+        }
+        if (workingRoster.length > 0) {
+            const rosterLines = workingRoster
+                .map((e) => `- ${e.id}: ${e.name} (${e.category})${e.aliases.length > 0 ? ` [aliases: ${e.aliases.join(', ')}]` : ''}`)
+                .join('\n');
+            sections.push(`ENTITY ROSTER:\n${rosterLines}`);
+        }
+        if (workingFacts.length > 0) {
+            const factLines = workingFacts
+                .slice(0, 12)
+                .map((s) => `- ${s.entityName} (${s.entityId}): ${s.facts
+                .map((f) => `${f.attribute}=${f.value} (${f.certainty})`)
+                .join('; ')}`)
+                .join('\n');
+            sections.push(`KNOWN FACTS AS OF STORY_TIME ${storyTime}:\n${factLines}`);
+        }
+        if (workingPrevParas.length > 0) {
+            const prevText = workingPrevParas
+                .map((p) => `[¶${p.idx}] ${p.text.slice(0, 600)}`)
+                .join('\n');
+            sections.push(`PREVIOUS PARAGRAPHS:\n${prevText}`);
+        }
+        sections.push(`TARGET PARAGRAPH [¶${paragraphIdx}]:\n${paragraphText}`);
+        return sections.join('\n\n');
+    };
+    let promptText = assemblePrompt();
+    // Structured shrinking in strict priority order:
+    // 1) oldest prior paragraphs, 2) summaries, 3) low-priority facts & roster entries
+    while (estimateTokens(promptText) > tokenBudget && workingPrevParas.length > 0) {
+        workingPrevParas.shift();
+        promptText = assemblePrompt();
     }
-    if (entityRoster.length > 0) {
-        const rosterLines = entityRoster
-            .slice(0, 30)
-            .map((e) => `- ${e.id}: ${e.name} (${e.category})${e.aliases.length > 0 ? ` [aliases: ${e.aliases.join(', ')}]` : ''}`)
-            .join('\n');
-        sections.push(`ENTITY ROSTER:\n${rosterLines}`);
+    if (estimateTokens(promptText) > tokenBudget && workingChapterSummary) {
+        workingChapterSummary = null;
+        promptText = assemblePrompt();
     }
-    if (knownFactsSnapshot.length > 0) {
-        const factLines = knownFactsSnapshot
-            .slice(0, 12)
-            .map((s) => `- ${s.entityName} (${s.entityId}): ${s.facts
-            .map((f) => `${f.attribute}=${f.value} (${f.certainty})`)
-            .join('; ')}`)
-            .join('\n');
-        sections.push(`KNOWN FACTS AS OF STORY_TIME ${storyTime}:\n${factLines}`);
+    while (estimateTokens(promptText) > tokenBudget && workingEndStates.length > 0) {
+        workingEndStates.shift();
+        promptText = assemblePrompt();
     }
-    if (previousParagraphs.length > 0) {
-        const prevText = previousParagraphs
-            .map((p) => `[¶${p.idx}] ${p.text.slice(0, 600)}`)
-            .join('\n');
-        sections.push(`PREVIOUS PARAGRAPHS:\n${prevText}`);
+    // Drop low-priority facts: entities NOT mentioned directly in target paragraph first
+    while (estimateTokens(promptText) > tokenBudget && workingFacts.length > 0) {
+        const lowPriorityIdx = workingFacts.findIndex((f) => !targetMentionedIds.has(f.entityId));
+        if (lowPriorityIdx >= 0) {
+            workingFacts.splice(lowPriorityIdx, 1);
+        }
+        else {
+            const longest = workingFacts.reduce((bestIdx, item, idx, arr) => item.facts.length > arr[bestIdx].facts.length ? idx : bestIdx, 0);
+            if (workingFacts[longest].facts.length > 1) {
+                workingFacts[longest].facts.pop();
+            }
+            else {
+                workingFacts.pop();
+            }
+        }
+        promptText = assemblePrompt();
     }
-    sections.push(`TARGET PARAGRAPH [¶${paragraphIdx}]:\n${paragraphText}`);
-    let promptText = sections.join('\n\n');
-    if (promptText.length > MAX_CHARS_BUDGET) {
-        // Trim previous paragraphs / facts first while preserving target paragraph verbatim
+    while (estimateTokens(promptText) > tokenBudget && workingRoster.length > 0) {
+        const lowIdx = workingRoster.findIndex((e) => !targetMentionedIds.has(e.id));
+        if (lowIdx >= 0) {
+            workingRoster.splice(lowIdx, 1);
+        }
+        else {
+            workingRoster.pop();
+        }
+        promptText = assemblePrompt();
+    }
+    // Final hard clamp so caller never silently overflows contextLength - maxOutputTokens - schemaSize
+    if (estimateTokens(promptText) > tokenBudget) {
         const targetSection = `TARGET PARAGRAPH [¶${paragraphIdx}]:\n${paragraphText}`;
-        const remainingBudget = Math.max(500, MAX_CHARS_BUDGET - targetSection.length - 4);
-        const prefix = sections.slice(0, -1).join('\n\n').slice(0, remainingBudget);
-        promptText = `${prefix}\n\n${targetSection}`;
+        const maxChars = Math.floor(tokenBudget * CHARS_PER_TOKEN);
+        const remaining = Math.max(0, maxChars - targetSection.length - 4);
+        if (remaining > 60) {
+            const prefix = promptText.slice(0, remaining);
+            promptText = `${prefix}\n\n${targetSection}`.slice(0, maxChars);
+        }
+        else {
+            promptText = targetSection.slice(0, maxChars);
+        }
     }
     return {
         sceneMeta,
-        chapterSummary,
-        previousChapterEndStates,
-        previousParagraphs,
-        entityRoster,
-        knownFactsSnapshot,
+        chapterSummary: workingChapterSummary,
+        previousChapterEndStates: workingEndStates,
+        previousParagraphs: workingPrevParas,
+        entityRoster: workingRoster,
+        knownFactsSnapshot: workingFacts,
         promptText,
         estimatedTokens: estimateTokens(promptText),
     };

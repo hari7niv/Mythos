@@ -4,8 +4,10 @@ import type {
   LoreCitation,
   LoreQAEntry,
   LoreQueryScope,
+  RoleAssignment,
 } from '../../../src/types/studio';
 import type { LLMProvider } from '../providers/types';
+import { computePromptTokenBudget, estimateTokens } from './contextPack';
 import { cosineSimilarity, decodeVector } from './embeddings';
 
 export const NO_MANUSCRIPT_ANSWER = "I couldn't find that in your manuscript.";
@@ -368,6 +370,7 @@ export async function answerAskStory(params: {
   scope: LoreQueryScope;
   chatProvider: LLMProvider;
   chatModel?: string;
+  roleConfig?: Partial<RoleAssignment>;
   embeddingsProvider?: LLMProvider | null;
   embeddingsModel?: string;
   onToken?: (token: string) => void;
@@ -430,17 +433,33 @@ export async function answerAskStory(params: {
         .join('\n\n')
   );
 
+  const tokenBudget = computePromptTokenBudget({
+    contextLength: params.roleConfig?.contextLength ?? 8192,
+    maxOutputTokens: params.roleConfig?.maxOutputTokens ?? 1500,
+    schemaTokens: 250,
+  });
+
+  const maxContextChars = Math.floor(tokenBudget * 3.5);
+  let userContent = `QUESTION: ${query}\n\n${contextLines.join('\n\n')}`;
+  if (estimateTokens(userContent) > tokenBudget) {
+    userContent = userContent.slice(0, maxContextChars);
+  }
+
   const rawAnswer = await params.chatProvider.chat(
     [
       { role: 'system', content: ASK_STORY_SYSTEM_PROMPT },
       {
         role: 'user',
-        content: `QUESTION: ${query}\n\n${contextLines.join('\n\n')}`,
+        content: userContent,
       },
     ],
     {
       model: params.chatModel,
-      temperature: 0.1,
+      temperature: params.roleConfig?.temperature ?? 0.1,
+      maxTokens: params.roleConfig?.maxOutputTokens ?? 1500,
+      contextLength: params.roleConfig?.contextLength ?? 8192,
+      timeoutMs: params.roleConfig?.requestTimeoutMs,
+      keepAlive: params.roleConfig?.keepAlive,
       signal: params.signal,
     },
     params.onToken

@@ -8,13 +8,14 @@ import { TimelineView } from '@/components/TimelineView';
 import { CharacterGraphView } from '@/components/CharacterGraphView';
 import { EntityDossierDrawer } from '@/components/EntityDossierDrawer';
 import { CommandPalette } from '@/components/CommandPalette';
+import { FirstRunWizardModal } from '@/components/FirstRunWizardModal';
 import { ModelsSettingsModal } from '@/components/ModelsSettingsModal';
 import { AttributeRegistryModal } from '@/components/AttributeRegistryModal';
 import { WritingSettingsModal } from '@/components/WritingSettingsModal';
 import { modelsBridge } from '@/services/modelsBridge';
 import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { useStudioStore } from '@/store/useStudioStore';
-import type { ProviderHealth } from '@/types/studio';
+import type { ProviderHealth, WorkerStatusEvent } from '@/types/studio';
 
 export const App: React.FC = () => {
   const {
@@ -39,11 +40,23 @@ export const App: React.FC = () => {
   const draggingLeft = useRef(false);
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [modelsConfigured, setModelsConfigured] = useState(true);
   const [attributesOpen, setAttributesOpen] = useState(false);
   const [writingSettingsOpen, setWritingSettingsOpen] = useState(false);
   const [modelHealth, setModelHealth] = useState<ProviderHealth | null>(null);
+  const [workerBanner, setWorkerBanner] = useState<WorkerStatusEvent | null>(null);
 
   const refreshModelHealth = useCallback(() => {
+    modelsBridge
+      .getSettings()
+      .then((s) => {
+        const hasExtraction = Boolean(
+          s.roles.extraction?.providerId && s.roles.extraction?.model?.trim()
+        );
+        setModelsConfigured(hasExtraction);
+      })
+      .catch(() => {});
     modelsBridge
       .checkActiveHealth()
       .then(setModelHealth)
@@ -54,9 +67,38 @@ export const App: React.FC = () => {
   useEffect(() => {
     initLibrary();
     refreshModelHealth();
-    return timelineGraphBridge.onProjectDelta((delta) => {
+    modelsBridge
+      .getSettings()
+      .then((s) => {
+        if (!s.onboardingCompleted && s.providers.length === 0) {
+          setWizardOpen(true);
+        }
+      })
+      .catch(() => {});
+    let bannerTimer: number | null = null;
+    const unsubDelta = timelineGraphBridge.onProjectDelta((delta) => {
       useStudioStore.getState().applyProjectDelta(delta);
     });
+    const unsubWorker =
+      window.electronAPI?.worker?.onStatus((status) => {
+        setWorkerBanner(status);
+        if (bannerTimer !== null) {
+          window.clearTimeout(bannerTimer);
+          bannerTimer = null;
+        }
+        if (status.state === 'restarted') {
+          bannerTimer = window.setTimeout(() => {
+            setWorkerBanner((curr) =>
+              curr?.state === 'restarted' ? null : curr
+            );
+          }, 5000);
+        }
+      }) || (() => {});
+    return () => {
+      unsubDelta();
+      unsubWorker();
+      if (bannerTimer !== null) window.clearTimeout(bannerTimer);
+    };
   }, [initLibrary, refreshModelHealth]);
 
   // Save on window blur or unload so edits are never lost
@@ -173,6 +215,7 @@ export const App: React.FC = () => {
                 typographyOpen={typographyOpen}
                 setTypographyOpen={setTypographyOpen}
                 modelHealth={modelHealth}
+                modelsConfigured={modelsConfigured}
                 onOpenModels={() => setModelsOpen(true)}
                 onOpenWritingSettings={() => setWritingSettingsOpen(true)}
               />
@@ -203,6 +246,21 @@ export const App: React.FC = () => {
       )}
 
       <CommandPalette />
+      <FirstRunWizardModal
+        open={wizardOpen}
+        onClose={() => {
+          setWizardOpen(false);
+          refreshModelHealth();
+        }}
+        onCompleted={() => {
+          setWizardOpen(false);
+          refreshModelHealth();
+        }}
+        onOpenModels={() => {
+          setWizardOpen(false);
+          setModelsOpen(true);
+        }}
+      />
       <ModelsSettingsModal
         open={modelsOpen}
         onClose={() => {
@@ -210,6 +268,10 @@ export const App: React.FC = () => {
           refreshModelHealth();
         }}
         onHealthUpdated={setModelHealth}
+        onOpenWizard={() => {
+          setModelsOpen(false);
+          setWizardOpen(true);
+        }}
       />
       <AttributeRegistryModal
         open={attributesOpen}
@@ -219,6 +281,22 @@ export const App: React.FC = () => {
         open={writingSettingsOpen}
         onClose={() => setWritingSettingsOpen(false)}
       />
+
+      {workerBanner && (
+        <div
+          role={workerBanner.fatal ? 'alert' : 'status'}
+          className={`fixed bottom-11 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-surface border bg-bg shadow-float text-xs ${
+            workerBanner.fatal
+              ? 'border-danger text-danger font-medium'
+              : 'border-border text-text'
+          }`}
+        >
+          {workerBanner.message ||
+            (workerBanner.state === 'restarted'
+              ? 'Background engine restarted'
+              : 'Background engine restarting…')}
+        </div>
+      )}
     </div>
   );
 };

@@ -48,6 +48,7 @@ interface BookEditorProps {
   typographyOpen?: boolean;
   setTypographyOpen?: (open: boolean) => void;
   modelHealth?: ProviderHealth | null;
+  modelsConfigured?: boolean;
   onOpenModels?: () => void;
   onOpenWritingSettings?: () => void;
 }
@@ -208,6 +209,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   typographyOpen: controlledTypoOpen,
   setTypographyOpen: setControlledTypoOpen,
   modelHealth,
+  modelsConfigured = true,
   onOpenModels,
   onOpenWritingSettings,
 }) => {
@@ -1657,33 +1659,69 @@ export const BookEditor: React.FC<BookEditorProps> = ({
               type="button"
               onClick={() => setActivityOpen((o) => !o)}
               className={`transition-colors duration-ui hover:text-text ${
-                (jobSnapshot?.failedCount || 0) > 0 ? 'text-danger' : 'text-text-muted'
+                (jobSnapshot?.failedCount || 0) > 0 ||
+                jobSnapshot?.pausedReason === 'model-unreachable'
+                  ? 'text-danger'
+                  : jobSnapshot?.pausedReason === 'no-model'
+                    ? 'text-warning'
+                    : 'text-text-muted'
               }`}
-              title="View background analysis activity"
+              title={
+                jobSnapshot?.pausedMessage ||
+                'View background analysis activity'
+              }
             >
-              {(jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0) > 0
-                ? `Analyzing ${(jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0)} ${
-                    (jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0) === 1
-                      ? 'paragraph'
-                      : 'paragraphs'
-                  }`
-                : (jobSnapshot?.failedCount || 0) > 0
-                  ? `${jobSnapshot?.failedCount} analysis failed`
-                  : 'Analysis ready'}
+              {jobSnapshot?.pausedReason
+                ? jobSnapshot.pausedMessage ||
+                  (jobSnapshot.pausedReason === 'no-model'
+                    ? 'No model configured'
+                    : 'Model unreachable')
+                : (jobSnapshot?.pendingCount || 0) +
+                      (jobSnapshot?.runningCount || 0) >
+                    0
+                  ? `Analyzing ${
+                      (jobSnapshot?.pendingCount || 0) +
+                      (jobSnapshot?.runningCount || 0)
+                    } ${
+                      (jobSnapshot?.pendingCount || 0) +
+                        (jobSnapshot?.runningCount || 0) ===
+                      1
+                        ? 'paragraph'
+                        : 'paragraphs'
+                    }`
+                  : (jobSnapshot?.failedCount || 0) > 0
+                    ? `${jobSnapshot?.failedCount} analysis failed`
+                    : 'Analysis ready'}
             </button>
             {onOpenModels && (
               <button
                 type="button"
                 onClick={onOpenModels}
-                title={modelHealth?.error || 'Open model settings'}
+                title={
+                  !modelsConfigured
+                    ? 'Assign an extraction model in Models settings'
+                    : modelHealth?.errorInfo?.message ||
+                      modelHealth?.error ||
+                      'Open model settings'
+                }
                 className="flex items-center gap-1.5 text-text-muted hover:text-text transition-colors duration-ui"
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
-                    modelHealth?.ok ? 'bg-success' : 'bg-text-muted/60'
+                    !modelsConfigured
+                      ? 'bg-warning'
+                      : modelHealth?.ok
+                        ? 'bg-success'
+                        : 'bg-danger/70'
                   }`}
                 />
-                <span>{modelHealth?.ok ? 'Models ready' : 'Models offline'}</span>
+                <span>
+                  {!modelsConfigured
+                    ? 'Models: Setup needed'
+                    : modelHealth?.ok
+                      ? 'Models ready'
+                      : 'Models offline'}
+                </span>
               </button>
             )}
             <span>{isSaving ? 'Saving…' : lastSavedAt}</span>

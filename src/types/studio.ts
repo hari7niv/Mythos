@@ -572,6 +572,26 @@ export type ExportFormat = 'markdown' | 'json';
 
 export type ProviderType = 'ollama' | 'openai-compatible' | 'anthropic';
 export type ModelRole = 'extraction' | 'verification' | 'askStory' | 'embeddings';
+export type StructuredOutputMode = 'auto' | 'strict-schema' | 'prompt-only';
+
+export type ProviderErrorKind =
+  | 'server-not-running'
+  | 'model-not-found'
+  | 'model-not-loaded'
+  | 'context-overflow'
+  | 'timeout'
+  | 'unsupported-structured-output'
+  | 'invalid-output';
+
+export interface ProviderErrorInfo {
+  kind: ProviderErrorKind;
+  message: string;
+  fixSuggestion: string;
+  transient: boolean;
+  statusCode?: number;
+  providerId?: string;
+  model?: string;
+}
 
 export interface ProviderConfigPublic {
   id: string;
@@ -596,17 +616,64 @@ export interface ProviderConfigInput {
 export interface RoleAssignment {
   providerId: string;
   model: string;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  temperature?: number;
+  requestTimeoutMs?: number;
+  structuredOutputMode?: StructuredOutputMode;
+  keepAlive?: string;
 }
 
 export interface ModelsSettingsState {
   localOnly: boolean;
+  trustedLanHosts: string[];
+  onboardingCompleted: boolean;
+  keychainAvailable: boolean;
   providers: ProviderConfigPublic[];
   roles: Record<ModelRole, RoleAssignment>;
+  structuredOutputWarnings?: Record<string, boolean>;
+}
+
+export interface DetectedLocalProvider {
+  kind: 'ollama' | 'lmstudio';
+  name: string;
+  baseUrl: string;
+  latencyMs: number;
+  models: ModelInfo[];
+  recommendedExtractionModel: string | null;
+  recommendedEmbeddingsModel: string | null;
+}
+
+export interface RoleTestResult {
+  role: ModelRole;
+  ok: boolean;
+  latencyMs: number;
+  contextLength?: number;
+  loadedContextLength?: number;
+  structuredOutputEnforced?: boolean;
+  message: string;
+  errorInfo?: ProviderErrorInfo;
+}
+
+export interface OnboardingExtractionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  tokensPerSec?: number;
+  sampleParagraph: string;
+  facts: Array<{ entity: string; attribute: string; value: string; evidence: string }>;
+  entities: Array<{ surface: string; category: string }>;
+  error?: string;
+  errorInfo?: ProviderErrorInfo;
 }
 
 export interface ModelInfo {
   id: string;
   name: string;
+  type?: 'llm' | 'vlm' | 'embeddings' | 'unknown';
+  state?: 'loaded' | 'not-loaded' | 'unknown';
+  maxContextLength?: number;
+  loadedContextLength?: number;
+  capabilities?: string[];
 }
 
 export interface ProviderHealth {
@@ -615,6 +682,7 @@ export interface ProviderHealth {
   latencyMs: number;
   modelsCount?: number;
   error?: string;
+  errorInfo?: ProviderErrorInfo;
   checkedAt: string;
 }
 
@@ -662,7 +730,17 @@ export interface JobQueueSnapshot {
   pendingCount: number;
   runningCount: number;
   failedCount: number;
+  pausedReason?: 'no-model' | 'model-unreachable' | null;
+  pausedMessage?: string | null;
   jobs: JobSummary[];
+}
+
+export interface WorkerStatusEvent {
+  state: 'ready' | 'restarting' | 'restarted' | 'failed';
+  attempt: number;
+  maxAttempts: number;
+  message?: string;
+  fatal?: boolean;
 }
 
 export interface ExportBookResult {
@@ -671,18 +749,6 @@ export interface ExportBookResult {
   filePath?: string;
   filename: string;
   content: string;
-}
-
-export interface AnalyzeParagraphPayload {
-  sceneId: string;
-  chapterNumber: number;
-  paragraphIndex: number;
-  text: string;
-}
-
-export interface AnalyzeParagraphResult {
-  spellingIssues: SpellingIssue[];
-  conflicts: CanonConflict[];
 }
 
 export interface LoreQueryScope {
@@ -738,9 +804,17 @@ export interface ElectronAPI {
     saveProvider: (input: ProviderConfigInput) => Promise<ModelsSettingsState>;
     deleteProvider: (providerId: string) => Promise<ModelsSettingsState>;
     setLocalOnly: (localOnly: boolean) => Promise<ModelsSettingsState>;
+    setTrustedLanHosts: (hosts: string[]) => Promise<ModelsSettingsState>;
+    setOnboardingCompleted: (completed: boolean) => Promise<ModelsSettingsState>;
     assignRole: (role: ModelRole, assignment: RoleAssignment) => Promise<ModelsSettingsState>;
     listModels: (providerId: string) => Promise<ModelInfo[]>;
     testConnection: (providerId: string) => Promise<ProviderHealth>;
+    testRole: (role: ModelRole) => Promise<RoleTestResult>;
+    detectLocalProviders: () => Promise<DetectedLocalProvider[]>;
+    testSampleExtraction: (
+      providerId: string,
+      model: string
+    ) => Promise<OnboardingExtractionTestResult>;
     checkActiveHealth: () => Promise<ProviderHealth>;
     pullOllamaModel: (
       providerId: string,
@@ -889,8 +963,10 @@ export interface ElectronAPI {
       cb: (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
     ) => () => void;
   };
+  worker: {
+    onStatus: (cb: (status: WorkerStatusEvent) => void) => () => void;
+  };
   ai: {
-    analyzeParagraph: (payload: AnalyzeParagraphPayload) => Promise<AnalyzeParagraphResult>;
     askLore: (query: string, scope: LoreQueryScope) => Promise<LoreQAEntry | null>;
     onAskStoryStream: (cb: (chunk: AskStoryStreamChunk) => void) => () => void;
   };

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ProviderClassifiedError } from './errors';
 import type { ChatMessage, GenerateOptions } from './types';
 
 export function zodToCleanJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
@@ -7,61 +8,165 @@ export function zodToCleanJsonSchema(schema: z.ZodTypeAny): Record<string, unkno
   return rest;
 }
 
-function extractBalancedJson(text: string): string | null {
-  const startObj = text.indexOf('{');
-  const startArr = text.indexOf('[');
-  let start = -1;
-  let openChar = '{';
-  let closeChar = '}';
+/**
+ * Strips `<think>...</think>` and `<thought>...</thought>` blocks (including
+ * unclosed leading/trailing thinking tags) so reasoning traces never pollute
+ * JSON parsing or streamed chat answers.
+ */
+export function stripThinkingBlocks(raw: string): string {
+  let out = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thought>[\s\S]*?<\/thought>/gi, '');
 
-  if (startObj !== -1 && (startArr === -1 || startObj < startArr)) {
-    start = startObj;
-    openChar = '{';
-    closeChar = '}';
-  } else if (startArr !== -1) {
-    start = startArr;
-    openChar = '[';
-    closeChar = ']';
+  // Handle unclosed `<think>` or `<thought>` tag
+  const openTagMatch = out.match(/<(?:think|thought)>/i);
+  if (openTagMatch && openTagMatch.index !== undefined) {
+    const idx = openTagMatch.index;
+    const before = out.slice(0, idx).trim();
+    const after = out.slice(idx + openTagMatch[0].length);
+    // If valid JSON precedes `<think>`, keep `before`; otherwise drop only the tag wrapper
+    // and let candidate JSON extraction skip braces inside any reasoning prose.
+    if (before && (before.startsWith('{') || before.startsWith('['))) {
+      out = before;
+    } else {
+      // Remove any leading prose before the first JSON brace if an unclosed <think> appeared
+      out = `${before}\n${after}`;
+    }
   }
 
-  if (start === -1) return null;
+  return out.trim();
+}
 
-  let depth = 0;
-  let inString = false;
-  let escapeNext = false;
+/**
+ * Stateful filter for streaming chat chunks so `<think>...</think>` spans are
+ * not emitted to UI token listeners.
+ */
+export function createStreamThinkFilter(): {
+  push: (token: string) => string;
+  flush: () => string;
+} {
+  let inThink = false;
+  let buffer = '';
 
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (escapeNext) {
-      escapeNext = false;
-      continue;
-    }
-    if (ch === '\\' && inString) {
-      escapeNext = true;
-      continue;
-    }
-    if (ch === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-
-    if (ch === openChar) depth += 1;
-    else if (ch === closeChar) {
-      depth -= 1;
-      if (depth === 0) {
-        return text.slice(start, i + 1);
+  const processBuffer = (final: boolean): string => {
+    let emitted = '';
+    while (buffer.length > 0) {
+      if (inThink) {
+        const closeMatch = buffer.match(/<\/(?:think|thought)>/i);
+        if (closeMatch && closeMatch.index !== undefined) {
+          buffer = buffer.slice(closeMatch.index + closeMatch[0].length);
+          inThink = false;
+          continue;
+        }
+        // Keep a small tail in case closing tag spans chunk boundaries
+        if (!final && buffer.length > 16) {
+          buffer = buffer.slice(-16);
+        } else if (final) {
+          buffer = '';
+        }
+        break;
+      } else {
+        const openMatch = buffer.match(/<(?:think|thought)>/i);
+        if (openMatch && openMatch.index !== undefined) {
+          emitted += buffer.slice(0, openMatch.index);
+          buffer = buffer.slice(openMatch.index + openMatch[0].length);
+          inThink = true;
+          continue;
+        }
+        // Hold up to 10 trailing chars if '<' appears near the end (partial tag)
+        const ltIdx = buffer.lastIndexOf('<');
+        if (!final && ltIdx !== -1 && buffer.length - ltIdx < 10) {
+          emitted += buffer.slice(0, ltIdx);
+          buffer = buffer.slice(ltIdx);
+        } else {
+          emitted += buffer;
+          buffer = '';
+        }
+        break;
       }
     }
+    return emitted;
+  };
+
+  return {
+    push: (token: string) => {
+      buffer += token;
+      return processBuffer(false);
+    },
+    flush: () => processBuffer(true),
+  };
+}
+
+/**
+ * Extracts all balanced top-level `{...}` or `[...]` blocks in `text`,
+ * ignoring unbalanced or prose braces when possible.
+ */
+function extractAllBalancedJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') {
+      i += 1;
+      continue;
+    }
+
+    const openChar = ch;
+    const closeChar = ch === '{' ? '}' : ']';
+    let depth = 0;
+    let inString = false;
+    let escapeNext = false;
+    let foundEnd = -1;
+
+    for (let j = i; j < text.length; j++) {
+      const c = text[j];
+      if (escapeNext) {
+        escapeNext = false;
+        continue;
+      }
+      if (c === '\\' && inString) {
+        escapeNext = true;
+        continue;
+      }
+      if (c === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+
+      if (c === openChar) depth += 1;
+      else if (c === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          foundEnd = j;
+          break;
+        }
+      }
+    }
+
+    if (foundEnd !== -1) {
+      candidates.push(text.slice(i, foundEnd + 1));
+      i = foundEnd + 1;
+    } else {
+      i += 1;
+    }
   }
 
-  return text.slice(start);
+  return candidates;
+}
+
+function repairCandidateString(raw: string): string {
+  return raw
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'");
 }
 
 export function repairAndParseJson(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw;
 
-  let cleaned = raw.trim();
+  let cleaned = stripThinkingBlocks(raw);
 
   // Strip markdown code fences
   cleaned = cleaned
@@ -72,16 +177,30 @@ export function repairAndParseJson(raw: unknown): unknown {
   try {
     return JSON.parse(cleaned);
   } catch {
-    // Attempt balanced extraction and trailing-comma repair
+    // Attempt balanced extraction and trailing-comma repair across candidates
   }
 
-  const extracted = extractBalancedJson(cleaned) || cleaned;
-  const repaired = extracted
-    .replace(/,\s*([}\]])/g, '$1')
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2018\u2019]/g, "'");
+  // Also strip fenced code blocks embedded in prose
+  const unfenced = cleaned.replace(/```(?:json)?\s*([\s\S]*?)\s*```/gi, '$1');
+  const candidates = extractAllBalancedJsonCandidates(unfenced);
 
-  return JSON.parse(repaired);
+  let lastParseErr: unknown;
+  for (const cand of candidates) {
+    try {
+      return JSON.parse(cand);
+    } catch {
+      try {
+        return JSON.parse(repairCandidateString(cand));
+      } catch (err) {
+        lastParseErr = err;
+      }
+    }
+  }
+
+  if (lastParseErr) {
+    throw lastParseErr;
+  }
+  return JSON.parse(repairCandidateString(cleaned));
 }
 
 export type RawJsonCaller = (
@@ -93,7 +212,7 @@ export type RawJsonCaller = (
 /**
  * Wraps structured LLM calls with schema generation, JSON repair, Zod validation,
  * one automatic retry on invalid output, timeout, and abort support.
- * If output remains invalid after retry, discards it and returns null.
+ * Classified transport/model errors propagate so the caller can classify/pause/recover.
  */
 export async function generateValidatedJSON<T>(
   schema: z.ZodType<T>,
@@ -115,6 +234,7 @@ export async function generateValidatedJSON<T>(
     } catch (err) {
       if (
         opts?.signal?.aborted ||
+        err instanceof ProviderClassifiedError ||
         (err instanceof Error &&
           (err.name === 'AbortError' || err.name === 'LocalOnlyBlockedError'))
       ) {

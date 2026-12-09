@@ -11,31 +11,75 @@ const secrets_1 = require("../secrets");
 const anthropic_1 = require("./anthropic");
 const ollama_1 = require("./ollama");
 const openaiCompatible_1 = require("./openaiCompatible");
+const types_1 = require("./types");
 const DEFAULT_MODELS_CONFIG = {
     localOnly: true,
-    providers: [
-        {
-            id: 'ollama-local',
-            name: 'Ollama (Local)',
-            type: 'ollama',
-            baseUrl: 'http://127.0.0.1:11434',
-            enabled: true,
-        },
-    ],
+    trustedLanHosts: [],
+    onboardingCompleted: false,
+    providers: [],
     roles: {
-        extraction: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-        verification: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-        askStory: { providerId: 'ollama-local', model: 'qwen2.5:7b-instruct' },
-        embeddings: { providerId: 'ollama-local', model: 'nomic-embed-text' },
+        extraction: {
+            providerId: '',
+            model: '',
+            contextLength: 8192,
+            maxOutputTokens: 1500,
+            temperature: 0.1,
+            requestTimeoutMs: 45000,
+            structuredOutputMode: 'auto',
+            keepAlive: '30m',
+        },
+        verification: {
+            providerId: '',
+            model: '',
+            contextLength: 8192,
+            maxOutputTokens: 1500,
+            temperature: 0.1,
+            requestTimeoutMs: 45000,
+            structuredOutputMode: 'auto',
+            keepAlive: '30m',
+        },
+        askStory: {
+            providerId: '',
+            model: '',
+            contextLength: 8192,
+            maxOutputTokens: 1500,
+            temperature: 0.2,
+            requestTimeoutMs: 60000,
+            structuredOutputMode: 'auto',
+            keepAlive: '30m',
+        },
+        embeddings: {
+            providerId: '',
+            model: '',
+            contextLength: 8192,
+            requestTimeoutMs: 30000,
+        },
     },
+    structuredOutputWarnings: {},
 };
-function createProviderInstance(config, apiKey, localOnly) {
+function normalizeRoleAssignment(role, raw) {
+    const def = DEFAULT_MODELS_CONFIG.roles[role];
+    return {
+        providerId: raw?.providerId ?? def.providerId,
+        model: raw?.model ?? def.model,
+        contextLength: raw?.contextLength ?? def.contextLength ?? 8192,
+        maxOutputTokens: raw?.maxOutputTokens ?? def.maxOutputTokens ?? 1500,
+        temperature: raw?.temperature ?? def.temperature ?? (role === 'askStory' ? 0.2 : 0.1),
+        requestTimeoutMs: raw?.requestTimeoutMs ??
+            def.requestTimeoutMs ??
+            (role === 'askStory' ? 60000 : 45000),
+        structuredOutputMode: raw?.structuredOutputMode ?? def.structuredOutputMode ?? 'auto',
+        keepAlive: raw?.keepAlive ?? def.keepAlive ?? '30m',
+    };
+}
+function createProviderInstance(config, apiKey, localOnly, options) {
     if (config.type === 'ollama') {
         return new ollama_1.OllamaProvider({
             id: config.id,
             name: config.name,
             baseUrl: config.baseUrl,
             localOnly,
+            trustedLanHosts: options?.trustedLanHosts,
         });
     }
     if (config.type === 'anthropic') {
@@ -45,6 +89,7 @@ function createProviderInstance(config, apiKey, localOnly) {
             baseUrl: config.baseUrl,
             apiKey,
             localOnly,
+            trustedLanHosts: options?.trustedLanHosts,
         });
     }
     return new openaiCompatible_1.OpenAICompatibleProvider({
@@ -53,6 +98,9 @@ function createProviderInstance(config, apiKey, localOnly) {
         baseUrl: config.baseUrl,
         apiKey,
         localOnly,
+        trustedLanHosts: options?.trustedLanHosts,
+        promptOnlyModels: options?.promptOnlyModels,
+        onStructuredOutputFallback: options?.onStructuredOutputFallback,
     });
 }
 class ModelsConfigStore {
@@ -66,13 +114,18 @@ class ModelsConfigStore {
             const parsed = JSON.parse(raw);
             return {
                 localOnly: parsed.localOnly ?? true,
-                providers: parsed.providers && parsed.providers.length > 0
-                    ? parsed.providers
-                    : DEFAULT_MODELS_CONFIG.providers,
+                trustedLanHosts: Array.isArray(parsed.trustedLanHosts)
+                    ? parsed.trustedLanHosts
+                    : [],
+                onboardingCompleted: Boolean(parsed.onboardingCompleted),
+                providers: Array.isArray(parsed.providers) ? parsed.providers : [],
                 roles: {
-                    ...DEFAULT_MODELS_CONFIG.roles,
-                    ...(parsed.roles || {}),
+                    extraction: normalizeRoleAssignment('extraction', parsed.roles?.extraction),
+                    verification: normalizeRoleAssignment('verification', parsed.roles?.verification),
+                    askStory: normalizeRoleAssignment('askStory', parsed.roles?.askStory),
+                    embeddings: normalizeRoleAssignment('embeddings', parsed.roles?.embeddings),
                 },
+                structuredOutputWarnings: parsed.structuredOutputWarnings || {},
             };
         }
         catch {
@@ -85,7 +138,7 @@ class ModelsConfigStore {
         fs_1.default.writeFileSync(tmp, JSON.stringify(config, null, 2), 'utf-8');
         fs_1.default.renameSync(tmp, this.filePath);
     }
-    toPublicState(config, secretsMap) {
+    toPublicState(config, secretsMap, keychainAvailable = true) {
         const providers = config.providers.map((p) => {
             const secret = secretsMap[p.id];
             return {
@@ -100,9 +153,41 @@ class ModelsConfigStore {
         });
         return {
             localOnly: config.localOnly,
+            trustedLanHosts: config.trustedLanHosts || [],
+            onboardingCompleted: Boolean(config.onboardingCompleted),
+            keychainAvailable,
             providers,
             roles: config.roles,
+            structuredOutputWarnings: config.structuredOutputWarnings || {},
         };
+    }
+    setTrustedLanHosts(hosts) {
+        const current = this.readConfig();
+        const cleaned = Array.from(new Set(hosts.map((h) => (0, types_1.normalizeTrustedHostEntry)(h)).filter(Boolean)));
+        current.trustedLanHosts = cleaned;
+        this.writeConfig(current);
+        return current;
+    }
+    setOnboardingCompleted(completed) {
+        const current = this.readConfig();
+        current.onboardingCompleted = completed;
+        this.writeConfig(current);
+        return current;
+    }
+    getPromptOnlyModelsForProvider(providerId) {
+        const cfg = this.readConfig();
+        const warnings = cfg.structuredOutputWarnings || {};
+        const prefix = `${providerId}::`;
+        return Object.entries(warnings)
+            .filter(([k, val]) => val && k.startsWith(prefix))
+            .map(([k]) => k.slice(prefix.length));
+    }
+    recordStructuredOutputFallback(providerId, model) {
+        const current = this.readConfig();
+        const warnings = { ...(current.structuredOutputWarnings || {}) };
+        warnings[`${providerId}::${model}`] = true;
+        current.structuredOutputWarnings = warnings;
+        this.writeConfig(current);
     }
     upsertProvider(input) {
         const current = this.readConfig();
@@ -148,7 +233,13 @@ class ModelsConfigStore {
     }
     assignRole(role, assignment) {
         const current = this.readConfig();
-        current.roles[role] = assignment;
+        current.roles[role] = normalizeRoleAssignment(role, assignment);
+        if (assignment.structuredOutputMode === 'strict-schema' &&
+            assignment.providerId &&
+            assignment.model &&
+            current.structuredOutputWarnings) {
+            delete current.structuredOutputWarnings[`${assignment.providerId}::${assignment.model}`];
+        }
         this.writeConfig(current);
         return current;
     }
