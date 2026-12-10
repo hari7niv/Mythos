@@ -150,6 +150,7 @@ const GlobalSettingsSchema = zod_1.z.object({
         languageToolJarPath: zod_1.z.string().max(1024).optional(),
     })
         .optional(),
+    analysisMode: zod_1.z.enum(['live', 'on-chapter-save']).optional(),
 });
 const BookRecordSchema = zod_1.z
     .object({
@@ -177,6 +178,9 @@ const RoleAssignmentSchema = zod_1.z.object({
     maxOutputTokens: zod_1.z.number().int().min(64).max(128_000).optional(),
     temperature: zod_1.z.number().finite().min(0).max(2).optional(),
     requestTimeoutMs: zod_1.z.number().int().min(1000).max(600_000).optional(),
+    coldStartTimeoutMs: zod_1.z.number().int().min(5000).max(900_000).optional(),
+    minTimeoutMs: zod_1.z.number().int().min(1000).max(600_000).optional(),
+    maxTimeoutMs: zod_1.z.number().int().min(2000).max(900_000).optional(),
     structuredOutputMode: zod_1.z
         .enum(['auto', 'strict-schema', 'prompt-only'])
         .optional(),
@@ -298,6 +302,12 @@ exports.IPC_CHANNEL_SCHEMAS = {
     'models:testSampleExtraction': zod_1.z.tuple([IdSchema, ShortStringSchema]),
     'models:checkActiveHealth': zod_1.z.tuple([]),
     'models:pullOllamaModel': zod_1.z.tuple([IdSchema, ShortStringSchema]),
+    'models:warmupExtraction': zod_1.z.union([
+        zod_1.z.tuple([]),
+        zod_1.z.tuple([zod_1.z.object({ force: zod_1.z.boolean().optional() }).optional()]),
+    ]),
+    'models:bypassWarmup': zod_1.z.tuple([]),
+    'models:getWarmupStatus': zod_1.z.tuple([]),
     'jobs:syncParagraphs': zod_1.z.tuple([
         zod_1.z.object({
             bookId: IdSchema,
@@ -314,6 +324,12 @@ exports.IPC_CHANNEL_SCHEMAS = {
     ]),
     'jobs:rescanChapter': zod_1.z.tuple([IdSchema, zod_1.z.number().int().min(0).max(10000)]),
     'jobs:rescanBook': zod_1.z.tuple([IdSchema]),
+    'jobs:retryJob': zod_1.z.tuple([IdSchema, IdSchema]),
+    'jobs:retryAllFailed': zod_1.z.tuple([IdSchema]),
+    'jobs:pauseQueue': zod_1.z.tuple([IdSchema]),
+    'jobs:resumeQueue': zod_1.z.tuple([IdSchema]),
+    'jobs:clearCompleted': zod_1.z.tuple([IdSchema]),
+    'jobs:reduceContextAndResume': zod_1.z.tuple([IdSchema]),
     'jobs:rebuildAnalysis': zod_1.z.tuple([IdSchema]),
     'jobs:cancelRebuildAnalysis': zod_1.z.tuple([IdSchema]),
     'jobs:resumeRebuildAnalysis': zod_1.z.tuple([IdSchema]),

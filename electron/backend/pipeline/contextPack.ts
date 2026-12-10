@@ -45,7 +45,7 @@ export function estimateTokens(text: string): number {
 
 export function computePromptTokenBudget(opts?: TokenBudgetOptions): number {
   const contextLength = opts?.contextLength ?? 8192;
-  const maxOutputTokens = opts?.maxOutputTokens ?? 1500;
+  const maxOutputTokens = opts?.maxOutputTokens ?? 800;
   const schemaTokens = opts?.schemaTokens ?? 550;
   const available = Math.max(250, contextLength - maxOutputTokens - schemaTokens);
   return Math.min(MAX_TOKENS_BUDGET, available);

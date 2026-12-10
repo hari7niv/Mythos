@@ -41,6 +41,7 @@ class BackendClient {
     activeBookIds = new Set();
     pending = new Map();
     pullListeners = new Set();
+    warmupListeners = new Set();
     jobStatusListeners = new Set();
     timeSuggestionListeners = new Set();
     suggestedEntityListeners = new Set();
@@ -83,6 +84,9 @@ class BackendClient {
             if (msg.type === 'event') {
                 if (msg.channel === 'models:pullProgress') {
                     this.pullListeners.forEach((cb) => cb(msg.payload));
+                }
+                else if (msg.channel === 'models:warmupStatus') {
+                    this.warmupListeners.forEach((cb) => cb(msg.payload));
                 }
                 else if (msg.channel === 'jobs:statusChanged') {
                     this.jobStatusListeners.forEach((cb) => cb(msg.payload));
@@ -244,6 +248,12 @@ class BackendClient {
         this.pullListeners.add(cb);
         return () => {
             this.pullListeners.delete(cb);
+        };
+    }
+    onWarmupStatus(cb) {
+        this.warmupListeners.add(cb);
+        return () => {
+            this.warmupListeners.delete(cb);
         };
     }
     onJobStatusChanged(cb) {
@@ -434,7 +444,16 @@ class BackendClient {
         return this.call('modelsDetectLocalProviders');
     }
     modelsTestSampleExtraction(providerId, model) {
-        return this.callWithTimeout('modelsTestSampleExtraction', Math.max(this.callTimeoutMs, 60_000), providerId, model);
+        return this.callWithTimeout('modelsTestSampleExtraction', Math.max(this.callTimeoutMs, 195_000), providerId, model);
+    }
+    modelsWarmupExtraction(opts) {
+        return this.callWithTimeout('modelsWarmupExtraction', Math.max(this.callTimeoutMs, 195_000), opts);
+    }
+    modelsBypassWarmup() {
+        return this.call('modelsBypassWarmup');
+    }
+    modelsGetWarmupStatus() {
+        return this.call('modelsGetWarmupStatus');
     }
     modelsCheckActiveHealth() {
         return this.call('modelsCheckActiveHealth');
@@ -450,6 +469,24 @@ class BackendClient {
     }
     jobsRescanBook(bookId) {
         return this.call('jobsRescanBook', bookId);
+    }
+    jobsRetryJob(bookId, jobId) {
+        return this.call('jobsRetryJob', bookId, jobId);
+    }
+    jobsRetryAllFailed(bookId) {
+        return this.call('jobsRetryAllFailed', bookId);
+    }
+    jobsPauseQueue(bookId) {
+        return this.call('jobsPauseQueue', bookId);
+    }
+    jobsResumeQueue(bookId) {
+        return this.call('jobsResumeQueue', bookId);
+    }
+    jobsClearCompleted(bookId) {
+        return this.call('jobsClearCompleted', bookId);
+    }
+    jobsReduceContextAndResume(bookId) {
+        return this.call('jobsReduceContextAndResume', bookId);
     }
     jobsRebuildAnalysis(bookId) {
         return this.call('jobsRebuildAnalysis', bookId);

@@ -28,6 +28,16 @@ let keychainAvailableFlag = true;
 process.on('exit', () => {
     void languageTool.stop();
 });
+const warmupManager = new providers_1.ExtractionWarmupManager({
+    onStatusChanged: (status) => {
+        const ev = {
+            type: 'event',
+            channel: 'models:warmupStatus',
+            payload: status,
+        };
+        port.postMessage(ev);
+    },
+});
 function getRoleProvider(roleName) {
     const cfg = modelsStore.readConfig();
     const role = cfg.roles[roleName];
@@ -43,13 +53,37 @@ function getRoleProvider(roleName) {
             onStructuredOutputFallback: (pid, model) => {
                 modelsStore.recordStructuredOutputFallback(pid, model);
             },
+            onReasoningDetected: (pid, model) => {
+                modelsStore.recordReasoningDetected(pid, model);
+            },
+            onTokensPerSec: (pid, model, tokPerSec) => {
+                warmupManager.recordTokenRate(pid, model, tokPerSec);
+                modelsStore.recordMeasuredTokensPerSec(tokPerSec);
+            },
         }),
         model: role.model,
         roleConfig: role,
     };
 }
+async function warmupAssignedExtraction(opts) {
+    const rp = getRoleProvider('extraction');
+    if (!rp || !rp.model.trim()) {
+        return warmupManager.syncAssignment(rp?.provider.id || '', rp?.model || '');
+    }
+    const status = await warmupManager.ensureWarm({
+        provider: rp.provider,
+        model: rp.model,
+        roleConfig: rp.roleConfig,
+        force: opts?.force,
+    });
+    if (status.status === 'ready' || status.status === 'bypassed') {
+        jobQueue.resumePausedBooks(false);
+    }
+    return status;
+}
 const jobQueue = new jobQueue_1.JobQueue({
     repo,
+    warmupManager,
     onStatusChanged: (snapshot) => {
         const ev = {
             type: 'event',
@@ -140,6 +174,13 @@ function buildProvider(providerId) {
         promptOnlyModels: modelsStore.getPromptOnlyModelsForProvider(providerCfg.id),
         onStructuredOutputFallback: (pid, model) => {
             modelsStore.recordStructuredOutputFallback(pid, model);
+        },
+        onReasoningDetected: (pid, model) => {
+            modelsStore.recordReasoningDetected(pid, model);
+        },
+        onTokensPerSec: (pid, model, tokPerSec) => {
+            warmupManager.recordTokenRate(pid, model, tokPerSec);
+            modelsStore.recordMeasuredTokensPerSec(tokPerSec);
         },
     });
 }
@@ -249,6 +290,8 @@ async function dispatch(method, args) {
             if (typeof args[1] === 'boolean') {
                 keychainAvailableFlag = args[1];
             }
+            // Trigger warm-up of the assigned Extraction model on app start
+            void warmupAssignedExtraction().catch(() => { });
             return { ok: true };
         }
         case 'modelsGetSettings': {
@@ -301,9 +344,14 @@ async function dispatch(method, args) {
             return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
         case 'modelsAssignRole': {
-            const config = modelsStore.assignRole(args[0], args[1]);
-            if (args[0] === 'extraction') {
-                jobQueue.resumePausedBooks();
+            const roleName = args[0];
+            const assignment = args[1];
+            const config = modelsStore.assignRole(roleName, assignment);
+            if (roleName === 'extraction') {
+                warmupManager.invalidate();
+                warmupManager.syncAssignment(assignment.providerId, assignment.model);
+                jobQueue.resumePausedBooks(true);
+                void warmupAssignedExtraction({ force: false }).catch(() => { });
             }
             return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
         }
@@ -357,9 +405,36 @@ async function dispatch(method, args) {
             if (res.ok &&
                 typeof res.tokensPerSec === 'number' &&
                 res.tokensPerSec > 0) {
+                warmupManager.recordTokenRate(providerId, model, res.tokensPerSec);
+                warmupManager.markSucceeded(providerId, model, res.tokensPerSec);
                 modelsStore.recordMeasuredTokensPerSec(res.tokensPerSec);
+                if (res.speedVerdict === 'too-slow') {
+                    const curSettings = repo.getSettings();
+                    if (curSettings.analysisMode !== 'on-chapter-save') {
+                        repo.saveSettings({
+                            ...curSettings,
+                            analysisMode: 'on-chapter-save',
+                        });
+                    }
+                }
             }
             return res;
+        }
+        case 'modelsWarmupExtraction': {
+            const opts = args[0] || undefined;
+            return warmupAssignedExtraction(opts);
+        }
+        case 'modelsBypassWarmup': {
+            const cfg = modelsStore.readConfig();
+            const ext = cfg.roles.extraction;
+            const status = warmupManager.bypass(ext?.providerId, ext?.model);
+            jobQueue.resumePausedBooks(false);
+            return status;
+        }
+        case 'modelsGetWarmupStatus': {
+            const cfg = modelsStore.readConfig();
+            const ext = cfg.roles.extraction;
+            return warmupManager.syncAssignment(ext?.providerId, ext?.model);
         }
         case 'modelsCheckActiveHealth': {
             const cfg = modelsStore.readConfig();
@@ -431,6 +506,28 @@ async function dispatch(method, args) {
             return jobQueue.rescanChapter(args[0], args[1]);
         case 'jobsRescanBook':
             return jobQueue.rescanBook(args[0]);
+        case 'jobsRetryJob':
+            return jobQueue.retryJob(args[0], args[1]);
+        case 'jobsRetryAllFailed':
+            return jobQueue.retryAllFailed(args[0]);
+        case 'jobsPauseQueue':
+            return jobQueue.pauseQueue(args[0]);
+        case 'jobsResumeQueue':
+            return jobQueue.resumeQueue(args[0]);
+        case 'jobsClearCompleted':
+            return jobQueue.clearCompleted(args[0]);
+        case 'jobsReduceContextAndResume': {
+            const bookId = args[0];
+            const cfg = modelsStore.readConfig();
+            const curExt = cfg.roles.extraction;
+            const curCtx = curExt?.contextLength ?? 8192;
+            const nextCtx = Math.max(2048, Math.floor(curCtx / 2));
+            modelsStore.assignRole('extraction', {
+                ...curExt,
+                contextLength: nextCtx,
+            });
+            return jobQueue.resumeQueue(bookId);
+        }
         case 'jobsRebuildAnalysis':
             return jobQueue.startRebuildAnalysis(args[0]);
         case 'jobsCancelRebuildAnalysis':

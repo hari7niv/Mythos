@@ -28,6 +28,7 @@ import {
 import { entitiesBridge } from '@/services/entitiesBridge';
 import { jobsBridge } from '@/services/jobsBridge';
 import { loreBridge } from '@/services/loreBridge';
+import { modelsBridge } from '@/services/modelsBridge';
 import { defaultStoryTime, storyTimeBridge } from '@/services/storyTimeBridge';
 import { writingBridge } from '@/services/writingBridge';
 import { useStudioStore } from '@/store/useStudioStore';
@@ -43,6 +44,7 @@ import type {
   SceneTimeSuggestion,
   SpellingIssue,
   SuggestedEntity,
+  WarmupStatus,
 } from '@/types/studio';
 
 interface BookEditorProps {
@@ -239,6 +241,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     resolveConflictIgnore,
     resolveConflictDismissMaybe,
     openEntityDossier,
+    jumpToCitation,
     highlightedParagraph,
   } = useStudioStore();
 
@@ -247,6 +250,10 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   const idleSyncTimerRef = useRef<number | null>(null);
   const lastSyncedSigRef = useRef<string>('');
   const dirtyForSyncRef = useRef<boolean>(false);
+  const analysisModeRef = useRef<'live' | 'on-chapter-save'>(
+    globalSettings.analysisMode ?? 'live'
+  );
+  analysisModeRef.current = globalSettings.analysisMode ?? 'live';
 
   const [localTypoOpen, setLocalTypoOpen] = useState(false);
   const typoOpen = controlledTypoOpen ?? localTypoOpen;
@@ -254,6 +261,10 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
   const [activityOpen, setActivityOpen] = useState(false);
   const [jobSnapshot, setJobSnapshot] = useState<JobQueueSnapshot | null>(null);
+  const [warmupStatus, setWarmupStatus] = useState<WarmupStatus | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [testingSlowModel, setTestingSlowModel] = useState(false);
+  const [slowTestNote, setSlowTestNote] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState<BookScanProgress | null>(null);
   const [suggestedEntities, setSuggestedEntities] = useState<SuggestedEntity[]>([]);
   const [mergeTargetBySug, setMergeTargetBySug] = useState<Record<string, string>>({});
@@ -422,7 +433,11 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     content: scene?.contentHtml || '',
     editorProps: {
       handleKeyDown: (_view, event) => {
-        if (event.key === 'Enter' && editorRef.current) {
+        if (
+          event.key === 'Enter' &&
+          editorRef.current &&
+          analysisModeRef.current === 'live'
+        ) {
           const ed = editorRef.current;
           window.setTimeout(() => {
             dirtyForSyncRef.current = true;
@@ -440,14 +455,17 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       const html = ed.getHTML();
       updateSceneContent(scene.id, html);
 
-      // Paragraph change detection: 2s idle after typing (coalesced, never per-keystroke)
+      // Paragraph change detection: 2s idle after typing in live mode (deferred until chapter save otherwise)
       dirtyForSyncRef.current = true;
       if (idleSyncTimerRef.current !== null) {
         window.clearTimeout(idleSyncTimerRef.current);
+        idleSyncTimerRef.current = null;
       }
-      idleSyncTimerRef.current = window.setTimeout(() => {
-        flushParagraphSync(ed);
-      }, 2000);
+      if (analysisModeRef.current === 'live') {
+        idleSyncTimerRef.current = window.setTimeout(() => {
+          flushParagraphSync(ed);
+        }, 2000);
+      }
 
       const { from } = ed.state.selection;
       const textBefore = ed.state.doc.textBetween(Math.max(0, from - 24), from, '\n');
@@ -485,14 +503,21 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   const editorRef = useRef<any>(null);
   editorRef.current = editor;
 
-  // Subscribe to background job queue status & scene time suggestions
+  // Subscribe to background job queue status, warm-up status & scene time suggestions
   useEffect(() => {
-    if (!currentBookId) return;
+    modelsBridge.getWarmupStatus().then(setWarmupStatus).catch(() => {});
+    const unsubWarmup = modelsBridge.onWarmupStatus((st) => {
+      setWarmupStatus(st);
+    });
+    if (!currentBookId) return () => unsubWarmup();
     jobsBridge.getStatus(currentBookId).then(setJobSnapshot).catch(() => {});
     jobsBridge.getBookScanProgress(currentBookId).then(setScanProgress).catch(() => {});
     const unsubJobs = jobsBridge.onStatusChanged((snap) => {
       if (snap.bookId === currentBookId) {
         setJobSnapshot(snap);
+        if (snap.warmupState) {
+          setWarmupStatus(snap.warmupState);
+        }
       }
     });
     const unsubScan = jobsBridge.onScanProgress((ev) => {
@@ -535,6 +560,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       }
     });
     return () => {
+      unsubWarmup();
       unsubJobs();
       unsubScan();
       unsubTime();
@@ -546,6 +572,14 @@ export const BookEditor: React.FC<BookEditorProps> = ({
       }
     };
   }, [currentBookId, setConflicts, setSceneWritingIssues]);
+
+  // Tick elapsed timer every 1s only while Activity is open and a job is running
+  useEffect(() => {
+    if (!activityOpen || (jobSnapshot?.runningCount || 0) === 0) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [activityOpen, jobSnapshot?.runningCount]);
 
   useEffect(() => {
     if (!currentBookId || !activeSceneId) return;
@@ -1692,39 +1726,70 @@ export const BookEditor: React.FC<BookEditorProps> = ({
               onClick={() => setActivityOpen((o) => !o)}
               className={`transition-colors duration-ui hover:text-text ${
                 (jobSnapshot?.failedCount || 0) > 0 ||
-                jobSnapshot?.pausedReason === 'model-unreachable'
+                jobSnapshot?.pausedReason === 'model-unreachable' ||
+                jobSnapshot?.pausedReason === 'too-slow'
                   ? 'text-danger'
-                  : jobSnapshot?.pausedReason === 'no-model'
+                  : jobSnapshot?.pausedReason === 'no-model' ||
+                      jobSnapshot?.pausedReason === 'model-not-loaded' ||
+                      warmupStatus?.status === 'not-loaded'
                     ? 'text-warning'
-                    : 'text-text-muted'
+                    : warmupStatus?.status === 'loading' ||
+                        jobSnapshot?.pausedReason === 'warmup-required'
+                      ? 'text-accent'
+                      : 'text-text-muted'
               }`}
               title={
                 jobSnapshot?.pausedMessage ||
+                warmupStatus?.message ||
                 'View background analysis activity'
               }
             >
-              {jobSnapshot?.pausedReason
-                ? jobSnapshot.pausedMessage ||
-                  (jobSnapshot.pausedReason === 'no-model'
-                    ? 'No model configured'
-                    : 'Model unreachable')
-                : (jobSnapshot?.pendingCount || 0) +
-                      (jobSnapshot?.runningCount || 0) >
-                    0
-                  ? `Analyzing ${
-                      (jobSnapshot?.pendingCount || 0) +
-                      (jobSnapshot?.runningCount || 0)
-                    } ${
-                      (jobSnapshot?.pendingCount || 0) +
-                        (jobSnapshot?.runningCount || 0) ===
-                      1
-                        ? 'paragraph'
-                        : 'paragraphs'
-                    }`
-                  : (jobSnapshot?.failedCount || 0) > 0
-                    ? `${jobSnapshot?.failedCount} analysis failed`
-                    : 'Analysis ready'}
+              {warmupStatus?.status === 'loading' ||
+              jobSnapshot?.pausedReason === 'warmup-required'
+                ? 'Loading model…'
+                : warmupStatus?.status === 'not-loaded' ||
+                    jobSnapshot?.pausedReason === 'model-not-loaded'
+                  ? 'Model not loaded - load it in LM Studio'
+                  : jobSnapshot?.pausedReason
+                    ? jobSnapshot.pausedMessage ||
+                      (jobSnapshot.pausedReason === 'no-model'
+                        ? 'No model configured'
+                        : jobSnapshot.pausedReason === 'too-slow'
+                          ? 'The model is too slow or not responding'
+                          : jobSnapshot.pausedReason === 'user-paused'
+                            ? 'Paused by user'
+                            : 'Model unreachable')
+                    : (jobSnapshot?.pendingCount || 0) +
+                          (jobSnapshot?.runningCount || 0) >
+                        0
+                      ? `Analyzing ${
+                          (jobSnapshot?.pendingCount || 0) +
+                          (jobSnapshot?.runningCount || 0)
+                        } ${
+                          (jobSnapshot?.pendingCount || 0) +
+                            (jobSnapshot?.runningCount || 0) ===
+                          1
+                            ? 'paragraph'
+                            : 'paragraphs'
+                        }`
+                      : (jobSnapshot?.failedCount || 0) > 0
+                        ? `${jobSnapshot?.failedCount} analysis failed`
+                        : analysisModeRef.current === 'on-chapter-save'
+                          ? 'Analysis on chapter save'
+                          : 'Analysis ready'}
             </button>
+            {(warmupStatus?.status === 'loading' ||
+              jobSnapshot?.pausedReason === 'warmup-required' ||
+              warmupStatus?.status === 'not-loaded' ||
+              jobSnapshot?.pausedReason === 'model-not-loaded') && (
+              <button
+                type="button"
+                onClick={() => void modelsBridge.bypassWarmup().then(setWarmupStatus)}
+                className="text-text-muted hover:text-text underline transition-colors duration-ui"
+              >
+                Continue anyway
+              </button>
+            )}
             {onOpenModels && (
               <button
                 type="button"
@@ -1742,17 +1807,23 @@ export const BookEditor: React.FC<BookEditorProps> = ({
                   className={`w-1.5 h-1.5 rounded-full ${
                     !modelsConfigured
                       ? 'bg-warning'
-                      : modelHealth?.ok
-                        ? 'bg-success'
-                        : 'bg-danger/70'
+                      : warmupStatus?.status === 'loading'
+                        ? 'bg-accent'
+                        : modelHealth?.ok
+                          ? 'bg-success'
+                          : 'bg-danger/70'
                   }`}
                 />
                 <span>
                   {!modelsConfigured
                     ? 'Models: Setup needed'
-                    : modelHealth?.ok
-                      ? 'Models ready'
-                      : 'Models offline'}
+                    : warmupStatus?.status === 'loading'
+                      ? 'Loading model…'
+                      : warmupStatus?.status === 'not-loaded'
+                        ? 'Model not loaded'
+                        : modelHealth?.ok
+                          ? 'Models ready'
+                          : 'Models offline'}
                 </span>
               </button>
             )}
@@ -1760,83 +1831,386 @@ export const BookEditor: React.FC<BookEditorProps> = ({
           </div>
         </div>
 
-        {/* Small Activity Popover */}
+        {/* Circuit-breaker / Warm-up Banner when action is needed */}
+        {currentBookId &&
+          jobSnapshot?.pausedReason === 'too-slow' &&
+          !activityOpen && (
+            <div
+              role="status"
+              className="absolute bottom-10 right-6 z-30 max-w-md rounded-surface border border-danger/40 bg-bg shadow-float px-3 py-2 text-xs space-y-2"
+            >
+              <div className="font-medium text-danger">
+                The model is too slow or not responding
+              </div>
+              {slowTestNote && (
+                <div className="text-text-muted">{slowTestNote}</div>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={testingSlowModel}
+                  onClick={async () => {
+                    setTestingSlowModel(true);
+                    setSlowTestNote(null);
+                    try {
+                      const r = await modelsBridge.testRole('extraction');
+                      setSlowTestNote(`${r.message} (${r.latencyMs}ms)`);
+                    } finally {
+                      setTestingSlowModel(false);
+                    }
+                  }}
+                  className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 disabled:opacity-50"
+                >
+                  {testingSlowModel ? 'Testing…' : 'Test model'}
+                </button>
+                {onOpenModels && (
+                  <button
+                    type="button"
+                    onClick={onOpenModels}
+                    className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60"
+                  >
+                    Change model
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void jobsBridge
+                      .reduceContextAndResume(currentBookId)
+                      .then(setJobSnapshot)
+                  }
+                  className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60"
+                >
+                  Reduce context
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void jobsBridge.resumeQueue(currentBookId).then(setJobSnapshot)
+                  }
+                  className="px-2 py-1 rounded-control bg-accent text-bg hover:opacity-90"
+                >
+                  Resume
+                </button>
+              </div>
+            </div>
+          )}
+
+        {/* Activity Popover */}
         {activityOpen && (
           <div
             role="dialog"
             aria-label="Analysis activity"
-            className="absolute bottom-10 right-6 z-40 w-80 rounded-surface border border-border bg-bg shadow-float p-3 space-y-3 text-xs"
+            className="absolute bottom-10 right-6 z-40 w-96 rounded-surface border border-border bg-bg shadow-float p-3 space-y-2.5 text-xs"
           >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-text">Activity</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-text">Activity</span>
+                  <span className="text-text-muted tabular-nums">
+                    {(jobSnapshot?.pendingCount || 0) + (jobSnapshot?.runningCount || 0)} queued
+                  </span>
+                </div>
+                <div className="text-[11px] text-text-muted truncate tabular-nums">
+                  {jobSnapshot?.activeModel
+                    ? `${jobSnapshot.activeModel}${
+                        typeof jobSnapshot.tokensPerSec === 'number'
+                          ? ` · ${jobSnapshot.tokensPerSec} tok/s`
+                          : ''
+                      }`
+                    : 'No extraction model assigned'}
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => setActivityOpen(false)}
                 aria-label="Close activity"
-                className="p-1 rounded-control text-text-muted hover:text-text hover:bg-surface"
+                className="p-1 rounded-control text-text-muted hover:text-text hover:bg-surface shrink-0"
               >
                 <X className="w-4 h-4" strokeWidth={1.5} />
               </button>
             </div>
 
+            {(warmupStatus?.status === 'loading' ||
+              warmupStatus?.status === 'not-loaded' ||
+              jobSnapshot?.pausedReason === 'model-not-loaded') && (
+              <div className="p-2.5 rounded-control border border-warning/40 bg-warning/10 space-y-2">
+                <div className="font-medium text-text">
+                  {warmupStatus?.status === 'loading'
+                    ? 'Loading model…'
+                    : 'Model not loaded - load it in LM Studio'}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void modelsBridge
+                        .warmupExtraction({ force: true })
+                        .then(setWarmupStatus)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-bg text-text hover:bg-surface"
+                  >
+                    Retry warm-up
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void modelsBridge.bypassWarmup().then(setWarmupStatus)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-bg text-text-muted hover:text-text"
+                  >
+                    Continue anyway
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {currentBookId && jobSnapshot?.pausedReason === 'too-slow' && (
+              <div className="p-2.5 rounded-control border border-danger/40 bg-danger/10 space-y-2">
+                <div className="font-medium text-danger">
+                  The model is too slow or not responding
+                </div>
+                {slowTestNote && (
+                  <div className="text-text-muted">{slowTestNote}</div>
+                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={testingSlowModel}
+                    onClick={async () => {
+                      setTestingSlowModel(true);
+                      setSlowTestNote(null);
+                      try {
+                        const r = await modelsBridge.testRole('extraction');
+                        setSlowTestNote(`${r.message} (${r.latencyMs}ms)`);
+                      } finally {
+                        setTestingSlowModel(false);
+                      }
+                    }}
+                    className="px-2 py-1 rounded-control border border-border bg-bg text-text hover:bg-surface disabled:opacity-50"
+                  >
+                    {testingSlowModel ? 'Testing…' : 'Test model'}
+                  </button>
+                  {onOpenModels && (
+                    <button
+                      type="button"
+                      onClick={onOpenModels}
+                      className="px-2 py-1 rounded-control border border-border bg-bg text-text hover:bg-surface"
+                    >
+                      Change model
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge
+                        .reduceContextAndResume(currentBookId)
+                        .then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-bg text-text hover:bg-surface"
+                  >
+                    Reduce context
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge.resumeQueue(currentBookId).then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control bg-accent text-bg hover:opacity-90"
+                  >
+                    Resume
+                  </button>
+                </div>
+              </div>
+            )}
+
             {currentBookId && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {jobSnapshot?.pausedReason === 'user-paused' ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge.resumeQueue(currentBookId).then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control bg-accent text-bg hover:opacity-90 transition-colors duration-ui"
+                  >
+                    Resume queue
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge.pauseQueue(currentBookId).then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                  >
+                    Pause queue
+                  </button>
+                )}
+                {(jobSnapshot?.failedCount || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge
+                        .retryAllFailed(currentBookId)
+                        .then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                  >
+                    Retry all failed
+                  </button>
+                )}
+                {(jobSnapshot?.completedCount || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void jobsBridge
+                        .clearCompleted(currentBookId)
+                        .then(setJobSnapshot)
+                    }
+                    className="px-2 py-1 rounded-control border border-border bg-surface text-text-muted hover:text-text hover:bg-border/60 transition-colors duration-ui"
+                  >
+                    Clear completed
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
-                    jobsBridge
+                    void jobsBridge
                       .rescanChapter(currentBookId, scene.chapterNumber)
                       .then(setJobSnapshot)
                   }
-                  className="px-2.5 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                  className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
                 >
                   Re-scan chapter
                 </button>
                 <button
                   type="button"
                   onClick={() =>
-                    jobsBridge.rescanBook(currentBookId).then(setJobSnapshot)
+                    void jobsBridge.rescanBook(currentBookId).then(setJobSnapshot)
                   }
-                  className="px-2.5 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
+                  className="px-2 py-1 rounded-control border border-border bg-surface text-text hover:bg-border/60 transition-colors duration-ui"
                 >
                   Re-scan book
                 </button>
               </div>
             )}
 
-            <div className="max-h-56 overflow-y-auto divide-y divide-border">
+            <div className="max-h-64 overflow-y-auto divide-y divide-border">
               {!jobSnapshot || jobSnapshot.jobs.length === 0 ? (
                 <p className="py-4 text-center text-text-muted">
                   No recent analysis jobs.
                 </p>
               ) : (
-                jobSnapshot.jobs.map((job) => (
-                  <div key={job.id} className="py-2 space-y-0.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-text font-medium truncate">
-                        {job.type === 'analyze_paragraph'
-                          ? `Paragraph ${job.paragraphIdx ?? ''}`
-                          : job.type}
-                      </span>
-                      <span
-                        className={`capitalize ${
-                          job.status === 'failed'
-                            ? 'text-danger'
-                            : job.status === 'completed'
-                              ? 'text-success'
-                              : 'text-text-muted'
-                        }`}
-                      >
-                        {job.status}
-                      </span>
+                jobSnapshot.jobs.map((job) => {
+                  const elapsedSec =
+                    job.status === 'running' && job.startedAt
+                      ? Math.max(
+                          0,
+                          Math.round(
+                            (nowTick - new Date(job.startedAt).getTime()) / 1000
+                          )
+                        )
+                      : null;
+                  const maxRetryDisplay = Math.max(1, (job.maxAttempts ?? 4) - 1);
+                  let statusLabel = 'Waiting';
+                  let statusTooltip: string | undefined;
+                  let statusClass = 'text-text-muted';
+                  if (job.status === 'running') {
+                    statusLabel =
+                      elapsedSec !== null ? `Analyzing (${elapsedSec}s)` : 'Analyzing';
+                    statusClass = 'text-accent';
+                  } else if (job.status === 'completed') {
+                    statusLabel = 'Done';
+                    statusClass = 'text-success';
+                  } else if (job.status === 'failed') {
+                    statusLabel = `Failed (${job.errorReason || 'Error'})`;
+                    statusTooltip = job.error || statusLabel;
+                    statusClass = 'text-danger';
+                  } else if (job.status === 'pending') {
+                    if (jobSnapshot.pausedReason) {
+                      statusLabel = 'Paused';
+                      statusTooltip = `Paused: ${
+                        jobSnapshot.pausedMessage || jobSnapshot.pausedReason
+                      }`;
+                      statusClass = 'text-warning';
+                    } else if (job.attempts > 0) {
+                      statusLabel = `Retrying (attempt ${Math.min(
+                        job.attempts,
+                        maxRetryDisplay
+                      )}/${maxRetryDisplay})`;
+                      statusClass = 'text-warning';
+                    }
+                  }
+
+                  const locationTitle =
+                    job.type === 'analyze_paragraph'
+                      ? `Chapter ${job.chapterNumber ?? '?'}, paragraph ${
+                          job.paragraphIdx ?? '?'
+                        }`
+                      : job.type;
+
+                  return (
+                    <div key={job.id} className="py-2 space-y-1">
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <button
+                          type="button"
+                          disabled={!job.sceneId}
+                          onClick={() => {
+                            if (job.sceneId) {
+                              jumpToCitation(job.sceneId, job.paragraphIdx || 1);
+                              setActivityOpen(false);
+                            }
+                          }}
+                          className="flex-1 min-w-0 text-left hover:underline disabled:no-underline"
+                          title={
+                            job.sceneId
+                              ? 'Jump to paragraph'
+                              : undefined
+                          }
+                        >
+                          <div className="text-text font-medium truncate">
+                            {locationTitle}
+                          </div>
+                          {job.textPreview && (
+                            <div className="text-[11px] text-text-muted truncate">
+                              “{job.textPreview}”
+                            </div>
+                          )}
+                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0 max-w-[48%] justify-end">
+                          <span
+                            className={`tabular-nums truncate ${statusClass}`}
+                            title={statusTooltip}
+                          >
+                            {statusLabel}
+                          </span>
+                          {job.status === 'failed' && currentBookId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void jobsBridge
+                                  .retryJob(currentBookId, job.id)
+                                  .then(setJobSnapshot)
+                              }
+                              className="px-1.5 py-0.5 rounded-control border border-border bg-surface text-text hover:bg-border/60"
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {job.status === 'failed' && job.error && (
+                        <p
+                          className="text-[11px] text-text-muted truncate"
+                          title={job.error}
+                        >
+                          {job.error}
+                        </p>
+                      )}
                     </div>
-                    {job.error && (
-                      <p className="text-danger truncate" title={job.error}>
-                        {job.error}
-                      </p>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

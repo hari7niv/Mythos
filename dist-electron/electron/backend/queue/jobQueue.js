@@ -13,7 +13,19 @@ const extractParagraph_1 = require("../pipeline/extractParagraph");
 const seriesContinuity_1 = require("../pipeline/seriesContinuity");
 const summaries_1 = require("../pipeline/summaries");
 const verifyContradiction_1 = require("../pipeline/verifyContradiction");
+const errors_1 = require("../providers/errors");
+const timeouts_1 = require("../providers/timeouts");
+const warmup_1 = require("../providers/warmup");
 const checkParagraph_1 = require("../writing/checkParagraph");
+function makeWordPreview(text, maxWords = 6) {
+    const clean = (text || '').replace(/\s+/g, ' ').trim();
+    if (!clean)
+        return undefined;
+    const words = clean.split(' ');
+    if (words.length <= maxWords)
+        return clean;
+    return `${words.slice(0, maxWords).join(' ')}…`;
+}
 class JobQueue {
     repo;
     customAnalyzeHandler;
@@ -35,6 +47,8 @@ class JobQueue {
     getContradictionThreshold;
     chapterIdleDelayMs;
     probeIntervalMs;
+    retryBackoffBaseMs;
+    warmupManager;
     chapterTimers = new Map();
     runningLoops = new Map();
     cancelledJobIds = new Set();
@@ -43,6 +57,9 @@ class JobQueue {
     rebuildCancelledBooks = new Set();
     scanStateByBook = new Map();
     pausedByBook = new Map();
+    manuallyPausedBooks = new Set();
+    consecutiveTimeouts = new Map();
+    retrySleepCancels = new Map();
     unreachableProbeTimer = null;
     disposed = false;
     constructor(params) {
@@ -64,8 +81,10 @@ class JobQueue {
         this.getVerificationProvider = params.getVerificationProvider;
         this.getEmbeddingsProvider = params.getEmbeddingsProvider;
         this.getContradictionThreshold = params.getContradictionThreshold;
+        this.warmupManager = params.warmupManager ?? new warmup_1.ExtractionWarmupManager();
         this.chapterIdleDelayMs = params.chapterIdleDelayMs ?? 30_000;
         this.probeIntervalMs = params.probeIntervalMs ?? 15_000;
+        this.retryBackoffBaseMs = params.retryBackoffBaseMs ?? 1000;
     }
     withDb(bookId, fn) {
         const db = (0, db_1.openBookDatabase)(this.repo.bookFilePath(bookId));
@@ -85,7 +104,7 @@ class JobQueue {
             db.close();
         }
     }
-    toJobSummary(row) {
+    toJobSummary(row, sceneById, paraById) {
         let parsed = {};
         try {
             parsed = JSON.parse(row.payload || '{}');
@@ -93,27 +112,50 @@ class JobQueue {
         catch {
             parsed = {};
         }
+        const para = parsed.paragraphId ? paraById?.get(parsed.paragraphId) : undefined;
+        const resolvedSceneId = parsed.sceneId || para?.sceneId;
+        const sc = resolvedSceneId ? sceneById?.get(resolvedSceneId) : undefined;
+        const errorReason = row.status === 'failed' || parsed.error || parsed.errorKind
+            ? parsed.errorReason ||
+                (0, timeouts_1.formatReadableErrorReason)(parsed.errorKind, parsed.error)
+            : undefined;
         return {
             id: row.id,
             type: row.type,
-            sceneId: parsed.sceneId,
+            sceneId: resolvedSceneId,
+            sceneTitle: sc?.title,
+            chapterNumber: sc?.chapterNumber,
             paragraphId: parsed.paragraphId,
-            paragraphIdx: parsed.paragraphIdx,
+            paragraphIdx: parsed.paragraphIdx ?? para?.idx,
+            textPreview: makeWordPreview(para?.text, 6),
             status: row.status,
             priority: row.priority,
             attempts: row.attempts,
+            maxAttempts: parsed.errorKind === 'timeout' ? 4 : 2,
             error: parsed.error,
+            errorReason,
+            startedAt: parsed.startedAt,
             createdAt: row.created_at,
         };
     }
     getStatusSnapshot(bookId) {
         const filePath = this.repo.bookFilePath(bookId);
+        const extractionPair = this.getExtractionProvider?.() || null;
         if (!fs_1.default.existsSync(filePath)) {
             return {
                 bookId,
                 pendingCount: 0,
                 runningCount: 0,
                 failedCount: 0,
+                completedCount: 0,
+                activeModel: extractionPair?.model || '',
+                activeProviderId: extractionPair?.provider.id || '',
+                activeProviderName: extractionPair?.provider.name || '',
+                tokensPerSec: extractionPair
+                    ? this.warmupManager.getTokensPerSec(extractionPair.provider.id, extractionPair.model)
+                    : null,
+                warmupState: this.warmupManager.getStatus(),
+                consecutiveTimeouts: this.consecutiveTimeouts.get(bookId) ?? 0,
                 jobs: [],
             };
         }
@@ -124,7 +166,8 @@ class JobQueue {
             .prepare(`SELECT
           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pendingCount,
           SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS runningCount,
-          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failedCount
+          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failedCount,
+          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completedCount
          FROM jobs`)
             .get();
         const recentRows = db
@@ -140,17 +183,71 @@ class JobQueue {
            END ASC,
            priority DESC,
            created_at DESC
-         LIMIT 25`)
+         LIMIT 30`)
             .all();
+        const sceneById = new Map();
+        const paraById = new Map();
+        if (recentRows.length > 0) {
+            const pIds = new Set();
+            const sIds = new Set();
+            for (const r of recentRows) {
+                try {
+                    const p = JSON.parse(r.payload || '{}');
+                    if (p.paragraphId)
+                        pIds.add(p.paragraphId);
+                    if (p.sceneId)
+                        sIds.add(p.sceneId);
+                }
+                catch {
+                    // Ignore malformed row payload
+                }
+            }
+            if (pIds.size > 0) {
+                const placeholders = Array.from(pIds).map(() => '?').join(',');
+                const pRows = db
+                    .prepare(`SELECT id, scene_id AS sceneId, idx, text FROM paragraphs WHERE id IN (${placeholders})`)
+                    .all(...Array.from(pIds));
+                for (const pr of pRows) {
+                    paraById.set(pr.id, { text: pr.text, sceneId: pr.sceneId, idx: pr.idx });
+                    if (pr.sceneId)
+                        sIds.add(pr.sceneId);
+                }
+            }
+            if (sIds.size > 0) {
+                const placeholders = Array.from(sIds).map(() => '?').join(',');
+                const sRows = db
+                    .prepare(`SELECT id, chapter_number AS chapterNumber, title FROM scenes WHERE id IN (${placeholders})`)
+                    .all(...Array.from(sIds));
+                for (const sr of sRows) {
+                    sceneById.set(sr.id, {
+                        chapterNumber: sr.chapterNumber,
+                        title: sr.title,
+                    });
+                }
+            }
+        }
         const pause = this.pausedByBook.get(bookId);
+        const extractionPair = this.getExtractionProvider?.() || null;
+        const warm = extractionPair
+            ? this.warmupManager.syncAssignment(extractionPair.provider.id, extractionPair.model)
+            : this.warmupManager.getStatus();
         return {
             bookId,
             pendingCount: counts.pendingCount || 0,
             runningCount: counts.runningCount || 0,
             failedCount: counts.failedCount || 0,
+            completedCount: counts.completedCount || 0,
             pausedReason: pause?.reason ?? null,
             pausedMessage: pause?.message ?? null,
-            jobs: recentRows.map((r) => this.toJobSummary(r)),
+            activeModel: extractionPair?.model || '',
+            activeProviderId: extractionPair?.provider.id || '',
+            activeProviderName: extractionPair?.provider.name || '',
+            tokensPerSec: extractionPair
+                ? this.warmupManager.getTokensPerSec(extractionPair.provider.id, extractionPair.model) ?? warm.tokensPerSec ?? null
+                : null,
+            warmupState: warm,
+            consecutiveTimeouts: this.consecutiveTimeouts.get(bookId) ?? 0,
+            jobs: recentRows.map((r) => this.toJobSummary(r, sceneById, paraById)),
         };
     }
     emitSnapshot(bookId) {
@@ -934,10 +1031,130 @@ class JobQueue {
             clearTimeout(timer);
         }
         this.chapterTimers.clear();
+        for (const cancel of this.retrySleepCancels.values()) {
+            cancel();
+        }
+        this.retrySleepCancels.clear();
         if (this.unreachableProbeTimer) {
             clearInterval(this.unreachableProbeTimer);
             this.unreachableProbeTimer = null;
         }
+    }
+    async sleepBackoff(bookId, ms) {
+        if (ms <= 0 || this.disposed)
+            return;
+        await new Promise((resolve) => {
+            const done = () => {
+                this.retrySleepCancels.delete(bookId);
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(done, ms);
+            this.retrySleepCancels.set(bookId, done);
+        });
+    }
+    pauseQueue(bookId) {
+        this.manuallyPausedBooks.add(bookId);
+        this.pausedByBook.set(bookId, {
+            reason: 'user-paused',
+            message: 'Paused by user',
+        });
+        this.retrySleepCancels.get(bookId)?.();
+        return this.emitSnapshot(bookId);
+    }
+    resumeQueue(bookId) {
+        this.manuallyPausedBooks.delete(bookId);
+        this.consecutiveTimeouts.set(bookId, 0);
+        this.pausedByBook.delete(bookId);
+        this.retrySleepCancels.get(bookId)?.();
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return this.getStatusSnapshot(bookId);
+        this.withDb(bookId, (db) => {
+            db.prepare(`UPDATE jobs SET status = 'pending' WHERE status = 'running'`).run();
+        });
+        const snapshot = this.emitSnapshot(bookId);
+        if (snapshot.pendingCount > 0) {
+            this.ensureRunning(bookId);
+        }
+        return snapshot;
+    }
+    retryJob(bookId, jobId) {
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return this.getStatusSnapshot(bookId);
+        this.manuallyPausedBooks.delete(bookId);
+        this.consecutiveTimeouts.set(bookId, 0);
+        this.pausedByBook.delete(bookId);
+        this.withDb(bookId, (db) => {
+            const row = db
+                .prepare('SELECT payload FROM jobs WHERE id = ?')
+                .get(jobId);
+            if (!row)
+                return;
+            let parsed = {};
+            try {
+                parsed = JSON.parse(row.payload || '{}');
+            }
+            catch {
+                parsed = {};
+            }
+            delete parsed.error;
+            delete parsed.errorKind;
+            delete parsed.errorReason;
+            delete parsed.startedAt;
+            db.prepare(`UPDATE jobs SET status = 'pending', attempts = 0, payload = ? WHERE id = ?`).run(JSON.stringify(parsed), jobId);
+        });
+        const snapshot = this.emitSnapshot(bookId);
+        if (snapshot.pendingCount > 0) {
+            this.ensureRunning(bookId);
+        }
+        return snapshot;
+    }
+    retryAllFailed(bookId) {
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return this.getStatusSnapshot(bookId);
+        this.manuallyPausedBooks.delete(bookId);
+        this.consecutiveTimeouts.set(bookId, 0);
+        this.pausedByBook.delete(bookId);
+        this.withDb(bookId, (db) => {
+            const tx = db.transaction(() => {
+                const failedRows = db
+                    .prepare(`SELECT id, payload FROM jobs WHERE status = 'failed'`)
+                    .all();
+                const upd = db.prepare(`UPDATE jobs SET status = 'pending', attempts = 0, payload = ? WHERE id = ?`);
+                for (const r of failedRows) {
+                    let parsed = {};
+                    try {
+                        parsed = JSON.parse(r.payload || '{}');
+                    }
+                    catch {
+                        parsed = {};
+                    }
+                    delete parsed.error;
+                    delete parsed.errorKind;
+                    delete parsed.errorReason;
+                    delete parsed.startedAt;
+                    upd.run(JSON.stringify(parsed), r.id);
+                }
+            });
+            tx();
+        });
+        const snapshot = this.emitSnapshot(bookId);
+        if (snapshot.pendingCount > 0) {
+            this.ensureRunning(bookId);
+        }
+        return snapshot;
+    }
+    clearCompleted(bookId) {
+        const filePath = this.repo.bookFilePath(bookId);
+        if (!fs_1.default.existsSync(filePath))
+            return this.getStatusSnapshot(bookId);
+        this.withDb(bookId, (db) => {
+            db.prepare(`DELETE FROM jobs WHERE status IN ('completed', 'cancelled')`).run();
+        });
+        return this.emitSnapshot(bookId);
     }
     ensureReachabilityProbe() {
         if (this.disposed || this.unreachableProbeTimer || this.probeIntervalMs <= 0) {
@@ -948,8 +1165,8 @@ class JobQueue {
         }, this.probeIntervalMs);
     }
     stopReachabilityProbeIfIdle() {
-        const anyUnreachable = Array.from(this.pausedByBook.values()).some((p) => p.reason === 'model-unreachable');
-        if (!anyUnreachable && this.unreachableProbeTimer) {
+        const anyAutoResumable = Array.from(this.pausedByBook.values()).some((p) => p.reason === 'model-unreachable' || p.reason === 'model-not-loaded');
+        if (!anyAutoResumable && this.unreachableProbeTimer) {
             clearInterval(this.unreachableProbeTimer);
             this.unreachableProbeTimer = null;
         }
@@ -964,13 +1181,18 @@ class JobQueue {
             const h = await extractionPair.provider.health();
             if (!h.ok)
                 return;
+            if (typeof extractionPair.provider.checkModelLoadedState === 'function') {
+                const state = await extractionPair.provider.checkModelLoadedState(extractionPair.model);
+                if (state === 'not-loaded')
+                    return;
+            }
         }
         catch {
             return;
         }
-        this.resumePausedBooks();
+        this.resumePausedBooks(false);
     }
-    resumePausedBooks() {
+    resumePausedBooks(forceResetAll = true) {
         if (this.disposed)
             return;
         const candidates = new Set([
@@ -978,6 +1200,18 @@ class JobQueue {
             ...this.trackedBooks,
         ]);
         for (const bookId of candidates) {
+            if (!forceResetAll) {
+                if (this.manuallyPausedBooks.has(bookId))
+                    continue;
+                const pause = this.pausedByBook.get(bookId);
+                if (pause?.reason === 'too-slow' || pause?.reason === 'user-paused') {
+                    continue;
+                }
+            }
+            else {
+                this.manuallyPausedBooks.delete(bookId);
+                this.consecutiveTimeouts.set(bookId, 0);
+            }
             this.pausedByBook.delete(bookId);
             const snap = this.getStatusSnapshot(bookId);
             if (snap.pendingCount > 0) {
@@ -1047,6 +1281,22 @@ class JobQueue {
                 this.emitScanProgress(bookId);
                 break;
             }
+            if (this.manuallyPausedBooks.has(bookId)) {
+                this.pausedByBook.set(bookId, {
+                    reason: 'user-paused',
+                    message: 'Paused by user',
+                });
+                this.emitSnapshot(bookId);
+                break;
+            }
+            if ((this.consecutiveTimeouts.get(bookId) ?? 0) >= 3) {
+                this.pausedByBook.set(bookId, {
+                    reason: 'too-slow',
+                    message: 'The model is too slow or not responding',
+                });
+                this.emitSnapshot(bookId);
+                break;
+            }
             const filePath = this.repo.bookFilePath(bookId);
             if (!fs_1.default.existsSync(filePath))
                 break;
@@ -1080,6 +1330,55 @@ class JobQueue {
                 }
                 break;
             }
+            // Warm-up & LM Studio loaded-state gate before claiming first job
+            if (!this.customAnalyzeHandler &&
+                extractionPair &&
+                !this.warmupManager.isGateOpen(extractionPair.provider.id, extractionPair.model)) {
+                const hasPending = this.withDb(bookId, (db) => {
+                    const row = db
+                        .prepare(`SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'pending'`)
+                        .get();
+                    return row.cnt > 0;
+                });
+                if (hasPending) {
+                    this.pausedByBook.set(bookId, {
+                        reason: 'warmup-required',
+                        message: 'Loading model...',
+                    });
+                    this.emitSnapshot(bookId);
+                    const warm = await this.warmupManager.ensureWarm({
+                        provider: extractionPair.provider,
+                        model: extractionPair.model,
+                        roleConfig: extractionPair.roleConfig,
+                    });
+                    if (!this.warmupManager.isGateOpen(extractionPair.provider.id, extractionPair.model)) {
+                        if (warm.status === 'not-loaded') {
+                            this.pausedByBook.set(bookId, {
+                                reason: 'model-not-loaded',
+                                message: 'Model not loaded - load it in LM Studio',
+                            });
+                            await this.runWritingChecksForPendingParagraphs(bookId);
+                            this.ensureReachabilityProbe();
+                            this.emitSnapshot(bookId);
+                            break;
+                        }
+                        if (warm.status === 'failed') {
+                            this.pausedByBook.set(bookId, {
+                                reason: 'model-unreachable',
+                                message: 'Model unreachable',
+                            });
+                            await this.runWritingChecksForPendingParagraphs(bookId);
+                            this.ensureReachabilityProbe();
+                            this.emitSnapshot(bookId);
+                            if (this.scanStateByBook.has(bookId)) {
+                                this.emitScanProgress(bookId);
+                            }
+                            break;
+                        }
+                    }
+                    this.pausedByBook.delete(bookId);
+                }
+            }
             const claimed = this.withDb(bookId, (db) => {
                 const tx = db.transaction(() => {
                     const next = db
@@ -1092,11 +1391,13 @@ class JobQueue {
                     if (!next)
                         return null;
                     const nextAttempts = next.attempts + 1;
-                    db.prepare(`UPDATE jobs SET status = 'running', attempts = ? WHERE id = ?`).run(nextAttempts, next.id);
+                    const payloadObj = JSON.parse(next.payload);
+                    payloadObj.startedAt = new Date().toISOString();
+                    db.prepare(`UPDATE jobs SET status = 'running', attempts = ?, payload = ? WHERE id = ?`).run(nextAttempts, JSON.stringify(payloadObj), next.id);
                     return {
                         ...next,
                         attempts: nextAttempts,
-                        payloadObj: JSON.parse(next.payload),
+                        payloadObj,
                     };
                 });
                 return tx();
@@ -1126,6 +1427,9 @@ class JobQueue {
                 Boolean(currentScanCtrl?.reviewEntitiesBeforeChecks);
             try {
                 let unreachablePause = false;
+                let modelNotLoadedPause = false;
+                let extractionCompletedOk = false;
+                let invalidOutputError = null;
                 await this.withDbAsync(bookId, async (db) => {
                     if (this.customAnalyzeHandler) {
                         await this.customAnalyzeHandler({
@@ -1134,9 +1438,27 @@ class JobQueue {
                             jobId: claimed.id,
                             payload: claimed.payloadObj,
                         });
+                        extractionCompletedOk = true;
                     }
                     else if (extractionPair) {
                         const registry = this.repo.getAttributeRegistry();
+                        const contextScale = claimed.attempts <= 1
+                            ? 1
+                            : claimed.attempts === 2
+                                ? 0.6
+                                : claimed.attempts === 3
+                                    ? 0.35
+                                    : 0.2;
+                        const roleCtx = extractionPair.roleConfig?.contextLength ?? 8192;
+                        const estimatedPromptTokens = Math.round(Math.min(2500, roleCtx * contextScale * 0.6));
+                        const timeoutOverrideMs = this.warmupManager.resolveTimeoutMs({
+                            providerId: extractionPair.provider.id,
+                            model: extractionPair.model,
+                            roleConfig: extractionPair.roleConfig,
+                            estimatedPromptTokens,
+                            estimatedOutputTokens: extractionPair.roleConfig?.maxOutputTokens ??
+                                timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+                        });
                         const res = await (0, extractParagraph_1.extractAndPersistParagraph)({
                             db,
                             provider: extractionPair.provider,
@@ -1147,17 +1469,42 @@ class JobQueue {
                             textHash: claimed.payloadObj.textHash,
                             registry,
                             roleConfig: extractionPair.roleConfig,
+                            timeoutOverrideMs,
+                            contextScale,
                             mode: isQuickScan ? 'quick' : 'full',
                         });
                         if (!res.extracted) {
-                            const health = await extractionPair.provider.health().catch(() => ({
-                                ok: false,
-                                error: 'Model unreachable',
-                            }));
-                            if (!health.ok) {
-                                unreachablePause = true;
-                                return;
+                            if (res.failureKind === 'invalid-output') {
+                                invalidOutputError = new errors_1.ProviderClassifiedError({
+                                    kind: 'invalid-output',
+                                    message: 'Model returned malformed or off-schema output.',
+                                    fixSuggestion: 'Retry or choose an instruction-tuned model.',
+                                    transient: false,
+                                    providerId: extractionPair.provider.id,
+                                    model: extractionPair.model,
+                                });
                             }
+                            else {
+                                const health = await extractionPair.provider.health().catch(() => ({
+                                    ok: false,
+                                    error: 'Model unreachable',
+                                    errorInfo: undefined,
+                                }));
+                                if (!health.ok) {
+                                    if (health.errorInfo?.kind === 'model-not-loaded') {
+                                        modelNotLoadedPause = true;
+                                    }
+                                    else {
+                                        unreachablePause = true;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if (res.extracted) {
+                            extractionCompletedOk = true;
+                            this.consecutiveTimeouts.set(bookId, 0);
+                            this.warmupManager.markSucceeded(extractionPair.provider.id, extractionPair.model);
                         }
                         if (res.suggestedCreated > 0 && this.onSuggestedEntitiesChanged) {
                             this.onSuggestedEntitiesChanged({
@@ -1278,16 +1625,21 @@ class JobQueue {
                         }
                     }
                 });
-                // If the provider became unreachable, pause without marking paragraph analyzed
-                if (unreachablePause) {
+                // If the provider became unreachable or model unloaded, pause without marking paragraph analyzed
+                if (modelNotLoadedPause || unreachablePause) {
                     this.withDb(bookId, (db) => {
                         db.prepare(`UPDATE jobs SET status = 'pending', attempts = MAX(0, attempts - 1) WHERE id = ?`).run(claimed.id);
                     });
                     await this.runWritingChecksForPendingParagraphs(bookId);
-                    this.pausedByBook.set(bookId, {
-                        reason: 'model-unreachable',
-                        message: 'Model unreachable',
-                    });
+                    this.pausedByBook.set(bookId, modelNotLoadedPause
+                        ? {
+                            reason: 'model-not-loaded',
+                            message: 'Model not loaded - load it in LM Studio',
+                        }
+                        : {
+                            reason: 'model-unreachable',
+                            message: 'Model unreachable',
+                        });
                     this.ensureReachabilityProbe();
                     this.emitSnapshot(bookId);
                     if (this.scanStateByBook.has(bookId)) {
@@ -1295,8 +1647,12 @@ class JobQueue {
                     }
                     break;
                 }
-                // Run classify_scene_time on opening paragraphs (idx <= 2) when provider is available
+                if (extractionCompletedOk) {
+                    this.consecutiveTimeouts.set(bookId, 0);
+                }
+                // Run classify_scene_time on opening paragraphs (idx <= 2) on first attempt
                 if (!isQuickScan &&
+                    claimed.attempts === 1 &&
                     claimed.payloadObj.paragraphIdx <= 2 &&
                     extractionPair &&
                     this.onSceneTimeSuggestion &&
@@ -1379,6 +1735,9 @@ class JobQueue {
                         // Embedding generation is best-effort background work
                     }
                 }
+                if (invalidOutputError) {
+                    throw invalidOutputError;
+                }
                 this.withDb(bookId, (db) => {
                     if (this.cancelledJobIds.has(claimed.id)) {
                         this.cancelledJobIds.delete(claimed.id);
@@ -1389,13 +1748,42 @@ class JobQueue {
                 });
             }
             catch (err) {
-                const errorMsg = err instanceof Error ? err.message : String(err);
+                const info = (0, errors_1.classifyProviderError)({
+                    err,
+                    providerId: extractionPair?.provider.id,
+                    model: extractionPair?.model,
+                    providerType: extractionPair?.provider.type,
+                });
+                const errorMsg = info.message || (err instanceof Error ? err.message : String(err));
+                const errorReason = (0, timeouts_1.formatReadableErrorReason)(info.kind, errorMsg);
                 this.logger?.error('jobQueue', 'paragraph_job_error', err, {
                     bookId,
                     jobId: claimed.id,
                     attempt: claimed.attempts,
+                    errorKind: info.kind,
                 });
-                if (!this.cancelledJobIds.has(claimed.id) && !this.customAnalyzeHandler && extractionPair) {
+                if (info.kind === 'model-not-loaded') {
+                    if (extractionPair) {
+                        this.warmupManager.invalidate(extractionPair.provider.id, extractionPair.model);
+                    }
+                    this.withDb(bookId, (db) => {
+                        db.prepare(`UPDATE jobs SET status = 'pending', attempts = MAX(0, attempts - 1) WHERE id = ?`).run(claimed.id);
+                    });
+                    this.pausedByBook.set(bookId, {
+                        reason: 'model-not-loaded',
+                        message: 'Model not loaded - load it in LM Studio',
+                    });
+                    this.ensureReachabilityProbe();
+                    this.emitSnapshot(bookId);
+                    if (this.scanStateByBook.has(bookId)) {
+                        this.emitScanProgress(bookId);
+                    }
+                    break;
+                }
+                if (info.kind === 'server-not-running' &&
+                    !this.cancelledJobIds.has(claimed.id) &&
+                    !this.customAnalyzeHandler &&
+                    extractionPair) {
                     const health = await extractionPair.provider
                         .health()
                         .catch(() => ({ ok: false }));
@@ -1416,6 +1804,8 @@ class JobQueue {
                         break;
                     }
                 }
+                let pauseTooSlow = false;
+                let retryWaitMs = 0;
                 this.withDb(bookId, (db) => {
                     if (this.cancelledJobIds.has(claimed.id)) {
                         this.cancelledJobIds.delete(claimed.id);
@@ -1425,11 +1815,48 @@ class JobQueue {
                     const updatedPayload = {
                         ...claimed.payloadObj,
                         error: errorMsg,
+                        errorKind: info.kind,
+                        errorReason,
                     };
-                    // Run sequentially with one retry (attempts 1 -> retry once, attempts >= 2 -> failed)
-                    const nextStatus = claimed.attempts < 2 ? 'pending' : 'failed';
+                    if (info.kind === 'timeout') {
+                        const consec = (this.consecutiveTimeouts.get(bookId) ?? 0) + 1;
+                        this.consecutiveTimeouts.set(bookId, consec);
+                        // Retry timeouts up to 3 times (attempts 1, 2, 3 -> pending; 4th try -> failed)
+                        const nextStatus = claimed.attempts < 4 ? 'pending' : 'failed';
+                        db.prepare(`UPDATE jobs SET status = ?, payload = ? WHERE id = ?`).run(nextStatus, JSON.stringify(updatedPayload), claimed.id);
+                        if (consec >= 3) {
+                            pauseTooSlow = true;
+                        }
+                        else if (nextStatus === 'pending') {
+                            retryWaitMs =
+                                this.retryBackoffBaseMs * Math.pow(2, claimed.attempts - 1);
+                        }
+                        return;
+                    }
+                    this.consecutiveTimeouts.set(bookId, 0);
+                    // Model-not-found is terminal; invalid-output / context-overflow / generic transient get 1 retry
+                    const maxBeforeFail = info.kind === 'model-not-found' ? 1 : 2;
+                    const nextStatus = claimed.attempts < maxBeforeFail ? 'pending' : 'failed';
                     db.prepare(`UPDATE jobs SET status = ?, payload = ? WHERE id = ?`).run(nextStatus, JSON.stringify(updatedPayload), claimed.id);
+                    if (nextStatus === 'pending') {
+                        retryWaitMs = Math.min(2000, this.retryBackoffBaseMs);
+                    }
                 });
+                if (pauseTooSlow) {
+                    this.pausedByBook.set(bookId, {
+                        reason: 'too-slow',
+                        message: 'The model is too slow or not responding',
+                    });
+                    this.emitSnapshot(bookId);
+                    if (this.scanStateByBook.has(bookId)) {
+                        this.emitScanProgress(bookId);
+                    }
+                    break;
+                }
+                if (retryWaitMs > 0) {
+                    this.emitSnapshot(bookId);
+                    await this.sleepBackoff(bookId, retryWaitMs);
+                }
             }
             this.emitSnapshot(bookId);
             if (this.scanStateByBook.has(bookId)) {

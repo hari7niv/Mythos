@@ -64,11 +64,27 @@ const electronAPI = {
                 electron_1.ipcRenderer.removeListener('models:pullProgress', listener);
             };
         },
+        warmupExtraction: (opts) => electron_1.ipcRenderer.invoke('models:warmupExtraction', opts),
+        bypassWarmup: () => electron_1.ipcRenderer.invoke('models:bypassWarmup'),
+        getWarmupStatus: () => electron_1.ipcRenderer.invoke('models:getWarmupStatus'),
+        onWarmupStatus: (cb) => {
+            const listener = (_event, status) => cb(status);
+            electron_1.ipcRenderer.on('models:warmupStatus', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('models:warmupStatus', listener);
+            };
+        },
     },
     jobs: {
         syncParagraphs: (payload) => electron_1.ipcRenderer.invoke('jobs:syncParagraphs', payload),
         rescanChapter: (bookId, chapterNumber) => electron_1.ipcRenderer.invoke('jobs:rescanChapter', bookId, chapterNumber),
         rescanBook: (bookId) => electron_1.ipcRenderer.invoke('jobs:rescanBook', bookId),
+        retryJob: (bookId, jobId) => electron_1.ipcRenderer.invoke('jobs:retryJob', bookId, jobId),
+        retryAllFailed: (bookId) => electron_1.ipcRenderer.invoke('jobs:retryAllFailed', bookId),
+        pauseQueue: (bookId) => electron_1.ipcRenderer.invoke('jobs:pauseQueue', bookId),
+        resumeQueue: (bookId) => electron_1.ipcRenderer.invoke('jobs:resumeQueue', bookId),
+        clearCompleted: (bookId) => electron_1.ipcRenderer.invoke('jobs:clearCompleted', bookId),
+        reduceContextAndResume: (bookId) => electron_1.ipcRenderer.invoke('jobs:reduceContextAndResume', bookId),
         getBookScanEstimate: (bookId) => electron_1.ipcRenderer.invoke('jobs:getBookScanEstimate', bookId),
         startBookScan: (bookId, mode, opts) => electron_1.ipcRenderer.invoke('jobs:startBookScan', bookId, mode, opts),
         pauseBookScan: (bookId) => electron_1.ipcRenderer.invoke('jobs:pauseBookScan', bookId),

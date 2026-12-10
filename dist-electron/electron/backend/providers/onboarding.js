@@ -11,8 +11,8 @@ const extractParagraph_1 = require("../pipeline/extractParagraph");
 const errors_1 = require("./errors");
 const ollama_1 = require("./ollama");
 const openaiCompatible_1 = require("./openaiCompatible");
+const timeouts_1 = require("./timeouts");
 const types_1 = require("./types");
-const types_2 = require("./types");
 exports.DEFAULT_OLLAMA_LOOPBACK_URL = 'http://127.0.0.1:11434';
 exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = 'http://127.0.0.1:1234/v1';
 exports.SAMPLE_ONBOARDING_PARAGRAPH = 'Mara stepped into the Ashwood Archive with her brass lantern raised, her green eyes scanning the cracked slate floor. Behind her, Captain Rowan adjusted his iron cloak and reminded her that their truce would end at dawn.';
@@ -113,7 +113,7 @@ async function detectLocalProviders(options) {
         },
     ];
     const results = await Promise.all(targets.map(async (target) => {
-        if (!(0, types_2.isLocalhostUrl)(target.baseUrl)) {
+        if (!(0, types_1.isLocalhostUrl)(target.baseUrl)) {
             return null;
         }
         const controller = new AbortController();
@@ -322,6 +322,8 @@ async function testRoleAssignment(params) {
 async function runSampleExtractionTest(params) {
     const sampleParagraph = params.sampleParagraph ?? exports.SAMPLE_ONBOARDING_PARAGRAPH;
     const started = Date.now();
+    const isReasoningModel = (0, timeouts_1.isLikelyThinkingModelName)(params.model);
+    let detectedTokPerSec;
     if (!params.provider || !params.model.trim()) {
         return {
             ok: false,
@@ -350,9 +352,9 @@ async function runSampleExtractionTest(params) {
         ], {
             model: params.model,
             temperature: params.roleConfig?.temperature ?? 0.1,
-            maxTokens: params.roleConfig?.maxOutputTokens ?? 1200,
+            maxTokens: params.roleConfig?.maxOutputTokens ?? timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
             contextLength: params.roleConfig?.contextLength ?? 8192,
-            timeoutMs: params.roleConfig?.requestTimeoutMs ?? 45_000,
+            timeoutMs: params.roleConfig?.coldStartTimeoutMs ?? timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
             structuredOutputMode: params.roleConfig?.structuredOutputMode ?? 'auto',
             keepAlive: params.roleConfig?.keepAlive,
         });
@@ -380,11 +382,23 @@ async function runSampleExtractionTest(params) {
             category: e.category,
         }));
         const approxOutputTokens = Math.max(12, Math.round(JSON.stringify(output).length / 4));
-        const tokensPerSec = Number((approxOutputTokens / Math.max(latencyMs / 1000, 0.05)).toFixed(1));
+        detectedTokPerSec = Number((approxOutputTokens / Math.max(latencyMs / 1000, 0.05)).toFixed(1));
+        const speed = (0, timeouts_1.classifySpeedVerdict)({
+            tokensPerSec: detectedTokPerSec,
+            latencyMs,
+        });
+        const reasoningWarning = isReasoningModel && params.provider.type !== 'ollama'
+            ? 'This looks like a reasoning model; it will be slow for extraction'
+            : undefined;
         return {
             ok: true,
             latencyMs,
-            tokensPerSec,
+            tokensPerSec: detectedTokPerSec,
+            speedVerdict: speed.verdict,
+            speedMessage: speed.label,
+            recommendedAnalysisMode: speed.recommendedMode,
+            isReasoningModel,
+            reasoningWarning,
             sampleParagraph,
             facts: groundedFacts,
             entities,

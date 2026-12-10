@@ -125,6 +125,9 @@ function getBackend(): BackendClient {
     client.onPullProgress((progress) => {
       mainWindow?.webContents.send('models:pullProgress', progress);
     });
+    client.onWarmupStatus((status) => {
+      mainWindow?.webContents.send('models:warmupStatus', status);
+    });
     client.onJobStatusChanged((snapshot) => {
       mainWindow?.webContents.send('jobs:statusChanged', snapshot);
     });
@@ -573,6 +576,14 @@ function registerIpcHandlers(): void {
     backend.modelsPullOllamaModel(providerId as string, model as string)
   );
 
+  secureHandle('models:warmupExtraction', (opts) =>
+    backend.modelsWarmupExtraction((opts as { force?: boolean } | undefined) || undefined)
+  );
+
+  secureHandle('models:bypassWarmup', () => backend.modelsBypassWarmup());
+
+  secureHandle('models:getWarmupStatus', () => backend.modelsGetWarmupStatus());
+
   secureHandle('jobs:syncParagraphs', (payload) =>
     backend.jobsSyncParagraphs(payload as any)
   );
@@ -583,6 +594,30 @@ function registerIpcHandlers(): void {
 
   secureHandle('jobs:rescanBook', (bookId) =>
     backend.jobsRescanBook(bookId as string)
+  );
+
+  secureHandle('jobs:retryJob', (bookId, jobId) =>
+    backend.jobsRetryJob(bookId as string, jobId as string)
+  );
+
+  secureHandle('jobs:retryAllFailed', (bookId) =>
+    backend.jobsRetryAllFailed(bookId as string)
+  );
+
+  secureHandle('jobs:pauseQueue', (bookId) =>
+    backend.jobsPauseQueue(bookId as string)
+  );
+
+  secureHandle('jobs:resumeQueue', (bookId) =>
+    backend.jobsResumeQueue(bookId as string)
+  );
+
+  secureHandle('jobs:clearCompleted', (bookId) =>
+    backend.jobsClearCompleted(bookId as string)
+  );
+
+  secureHandle('jobs:reduceContextAndResume', (bookId) =>
+    backend.jobsReduceContextAndResume(bookId as string)
   );
 
   secureHandle('jobs:rebuildAnalysis', (bookId) =>

@@ -115,9 +115,11 @@ function classifyProviderError(params) {
         lower.includes('no model loaded')) {
         return {
             kind: 'model-not-loaded',
-            message: model
-                ? `Model "${model}" is not loaded in memory.`
-                : 'No model is currently loaded in memory.',
+            message: providerType === 'openai-compatible'
+                ? 'Model not loaded - load it in LM Studio'
+                : model
+                    ? `Model "${model}" is not loaded in memory.`
+                    : 'No model is currently loaded in memory.',
             fixSuggestion: 'Load the model in LM Studio (or pick a loaded model in Models settings).',
             transient: false,
             statusCode,
@@ -199,7 +201,8 @@ async function withTransientRetry(fn, opts) {
             const info = err instanceof ProviderClassifiedError
                 ? err.toInfo()
                 : classifyProviderError({ err });
-            if (!info.transient || attempt >= maxRetries) {
+            // Timeouts are retried by JobQueue with exponential backoff and a smaller context pack.
+            if (!info.transient || info.kind === 'timeout' || attempt >= maxRetries) {
                 throw err;
             }
             const delay = baseDelayMs * Math.pow(2, attempt);

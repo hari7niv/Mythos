@@ -16,6 +16,11 @@ import {
   stripThinkingBlocks,
 } from './jsonRepair';
 import {
+  DEFAULT_COLD_START_TIMEOUT_MS,
+  DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+  isLikelyThinkingModelName,
+} from './timeouts';
+import {
   assertEndpointAllowed,
   fetchWithTimeout,
   isLocalhostUrl,
@@ -47,6 +52,12 @@ export class OllamaProvider implements LLMProvider {
   readonly baseUrl: string;
   private readonly localOnly: boolean;
   private readonly trustedLanHosts: string[];
+  private readonly onReasoningDetected?: (providerId: string, model: string) => void;
+  private readonly onTokensPerSec?: (
+    providerId: string,
+    model: string,
+    tokensPerSec: number
+  ) => void;
   private supportsThinkFlag = true;
 
   constructor(params: {
@@ -55,12 +66,16 @@ export class OllamaProvider implements LLMProvider {
     baseUrl: string;
     localOnly: boolean;
     trustedLanHosts?: string[];
+    onReasoningDetected?: (providerId: string, model: string) => void;
+    onTokensPerSec?: (providerId: string, model: string, tokensPerSec: number) => void;
   }) {
     this.id = params.id;
     this.name = params.name;
     this.baseUrl = normalizeBaseUrl(params.baseUrl || 'http://127.0.0.1:11434');
     this.localOnly = params.localOnly;
     this.trustedLanHosts = params.trustedLanHosts || [];
+    this.onReasoningDetected = params.onReasoningDetected;
+    this.onTokensPerSec = params.onTokensPerSec;
   }
 
   private get isLocal(): boolean {
@@ -193,6 +208,7 @@ export class OllamaProvider implements LLMProvider {
           return withTransientRetry(
             async () => {
               const runChatCall = async (includeThink: boolean) => {
+                const callStart = Date.now();
                 const payload: Record<string, unknown> = {
                   model,
                   messages: msgs,
@@ -200,7 +216,8 @@ export class OllamaProvider implements LLMProvider {
                   keep_alive: callOpts?.keepAlive ?? '30m',
                   options: {
                     num_ctx: callOpts?.contextLength ?? 8192,
-                    num_predict: callOpts?.maxTokens ?? 1500,
+                    num_predict:
+                      callOpts?.maxTokens ?? DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
                     temperature: callOpts?.temperature ?? 0.1,
                   },
                 };
@@ -243,6 +260,9 @@ export class OllamaProvider implements LLMProvider {
                     errText.toLowerCase().includes('think')
                   ) {
                     this.supportsThinkFlag = false;
+                    if (isLikelyThinkingModelName(model)) {
+                      this.onReasoningDetected?.(this.id, model);
+                    }
                     return null;
                   }
                   throw new ProviderClassifiedError(
@@ -259,8 +279,31 @@ export class OllamaProvider implements LLMProvider {
                 const data = (await res.json()) as {
                   message?: { content?: string; reasoning?: string; thinking?: string };
                   response?: string;
+                  eval_count?: number;
+                  eval_duration?: number;
                 };
-                return stripThinkingBlocks(data.message?.content ?? data.response ?? '');
+                const rawContent = data.message?.content ?? data.response ?? '';
+                const hasReasoning =
+                  Boolean(data.message?.reasoning?.trim()) ||
+                  Boolean(data.message?.thinking?.trim()) ||
+                  /<(?:think|thought)>/i.test(rawContent);
+                if (hasReasoning && !this.supportsThinkFlag) {
+                  this.onReasoningDetected?.(this.id, model);
+                }
+                const elapsedMs = Math.max(1, Date.now() - callStart);
+                const approxTok =
+                  typeof data.eval_count === 'number' && data.eval_count > 0
+                    ? data.eval_count
+                    : Math.max(8, Math.round(rawContent.length / 4));
+                const durSec =
+                  typeof data.eval_duration === 'number' && data.eval_duration > 0
+                    ? data.eval_duration / 1e9
+                    : Math.max(elapsedMs / 1000, 0.05);
+                const tokPerSec = Number((approxTok / Math.max(durSec, 0.05)).toFixed(1));
+                if (Number.isFinite(tokPerSec) && tokPerSec > 0) {
+                  this.onTokensPerSec?.(this.id, model, tokPerSec);
+                }
+                return stripThinkingBlocks(rawContent);
               };
 
               const first = await runChatCall(this.supportsThinkFlag);
@@ -383,33 +426,48 @@ export class OllamaProvider implements LLMProvider {
       let fullText = '';
       let buffer = '';
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          let chunk: { message?: { content?: string }; done?: boolean };
-          try {
-            chunk = JSON.parse(trimmed) as {
-              message?: { content?: string };
-              done?: boolean;
-            };
-          } catch {
-            continue;
-          }
-          const rawToken = chunk.message?.content || '';
-          if (rawToken) {
-            const visible = thinkFilter.push(rawToken);
-            if (visible) {
-              fullText += visible;
-              onToken?.(visible);
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            let chunk: { message?: { content?: string }; done?: boolean };
+            try {
+              chunk = JSON.parse(trimmed) as {
+                message?: { content?: string };
+                done?: boolean;
+              };
+            } catch {
+              continue;
+            }
+            const rawToken = chunk.message?.content || '';
+            if (rawToken) {
+              const visible = thinkFilter.push(rawToken);
+              if (visible) {
+                fullText += visible;
+                onToken?.(visible);
+              }
             }
           }
         }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw err;
+        }
+        throw new ProviderClassifiedError(
+          classifyProviderError({
+            err,
+            providerId: this.id,
+            model,
+            providerType: 'ollama',
+          }),
+          err
+        );
       }
 
       const tail = thinkFilter.flush();
@@ -615,6 +673,131 @@ export class OllamaProvider implements LLMProvider {
       status: 'success',
       percent: 100,
       done: true,
+    });
+  }
+
+  async warmupModel(
+    model: string,
+    opts?: {
+      contextLength?: number;
+      keepAlive?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ ok: boolean; latencyMs: number; tokensPerSec?: number }> {
+    assertEndpointAllowed(this.baseUrl, this.localOnly, this.trustedLanHosts);
+    const cleanModel = model.trim();
+    if (!cleanModel) {
+      throw new ProviderClassifiedError({
+        kind: 'model-not-found',
+        message: 'Choose a model',
+        fixSuggestion: 'Select an installed Ollama model in Models settings.',
+        transient: false,
+        providerId: this.id,
+      });
+    }
+
+    const started = Date.now();
+    const timeoutMs = opts?.timeoutMs ?? DEFAULT_COLD_START_TIMEOUT_MS;
+
+    const sendPing = async (includeThink: boolean): Promise<Response | null> => {
+      const payload: Record<string, unknown> = {
+        model: cleanModel,
+        messages: [{ role: 'user', content: 'Respond with OK.' }],
+        stream: false,
+        keep_alive: opts?.keepAlive ?? '30m',
+        options: {
+          num_ctx: opts?.contextLength ?? 8192,
+          num_predict: 8,
+          temperature: 0,
+        },
+      };
+      if (includeThink) {
+        payload.think = false;
+      }
+
+      let res: Response;
+      try {
+        res = await fetchWithTimeout(
+          `${this.baseUrl}/api/chat`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+          timeoutMs,
+          opts?.signal
+        );
+      } catch (err) {
+        throw new ProviderClassifiedError(
+          classifyProviderError({
+            err,
+            providerId: this.id,
+            model: cleanModel,
+            providerType: 'ollama',
+          }),
+          err
+        );
+      }
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (
+          includeThink &&
+          (res.status === 400 || res.status === 422) &&
+          errText.toLowerCase().includes('think')
+        ) {
+          this.supportsThinkFlag = false;
+          if (isLikelyThinkingModelName(cleanModel)) {
+            this.onReasoningDetected?.(this.id, cleanModel);
+          }
+          return null;
+        }
+        throw new ProviderClassifiedError(
+          classifyProviderError({
+            statusCode: res.status,
+            responseText: errText,
+            providerId: this.id,
+            model: cleanModel,
+            providerType: 'ollama',
+          })
+        );
+      }
+      return res;
+    };
+
+    return withProviderConcurrencyLock(this.id, this.isLocal, async () => {
+      const first = await sendPing(this.supportsThinkFlag);
+      const res = first ?? (await sendPing(false));
+      const data = res
+        ? ((await res.json().catch(() => ({}))) as {
+            message?: { content?: string; reasoning?: string; thinking?: string };
+            eval_count?: number;
+            eval_duration?: number;
+          })
+        : {};
+      if (
+        (data.message?.reasoning?.trim() ||
+          data.message?.thinking?.trim() ||
+          /<(?:think|thought)>/i.test(data.message?.content || '')) &&
+        !this.supportsThinkFlag
+      ) {
+        this.onReasoningDetected?.(this.id, cleanModel);
+      }
+      const latencyMs = Math.max(1, Date.now() - started);
+      let tokensPerSec: number | undefined;
+      if (
+        typeof data.eval_count === 'number' &&
+        data.eval_count > 0 &&
+        typeof data.eval_duration === 'number' &&
+        data.eval_duration > 0
+      ) {
+        tokensPerSec = Number(
+          (data.eval_count / Math.max(data.eval_duration / 1e9, 0.01)).toFixed(1)
+        );
+        this.onTokensPerSec?.(this.id, cleanModel, tokensPerSec);
+      }
+      return { ok: true, latencyMs, tokensPerSec };
     });
   }
 

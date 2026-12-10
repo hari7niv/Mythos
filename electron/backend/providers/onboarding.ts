@@ -14,8 +14,13 @@ import {
 import { classifyProviderError } from './errors';
 import { OllamaProvider } from './ollama';
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import { isGlobalNetworkBlocked } from './types';
-import { isLocalhostUrl, type LLMProvider } from './types';
+import {
+  DEFAULT_COLD_START_TIMEOUT_MS,
+  DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+  classifySpeedVerdict,
+  isLikelyThinkingModelName,
+} from './timeouts';
+import { isGlobalNetworkBlocked, isLocalhostUrl, type LLMProvider } from './types';
 
 export const DEFAULT_OLLAMA_LOOPBACK_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_LMSTUDIO_LOOPBACK_URL = 'http://127.0.0.1:1234/v1';
@@ -384,6 +389,8 @@ export async function runSampleExtractionTest(params: {
 }): Promise<OnboardingExtractionTestResult> {
   const sampleParagraph = params.sampleParagraph ?? SAMPLE_ONBOARDING_PARAGRAPH;
   const started = Date.now();
+  const isReasoningModel = isLikelyThinkingModelName(params.model);
+  let detectedTokPerSec: number | undefined;
 
   if (!params.provider || !params.model.trim()) {
     return {
@@ -417,9 +424,11 @@ export async function runSampleExtractionTest(params: {
       {
         model: params.model,
         temperature: params.roleConfig?.temperature ?? 0.1,
-        maxTokens: params.roleConfig?.maxOutputTokens ?? 1200,
+        maxTokens:
+          params.roleConfig?.maxOutputTokens ?? DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
         contextLength: params.roleConfig?.contextLength ?? 8192,
-        timeoutMs: params.roleConfig?.requestTimeoutMs ?? 45_000,
+        timeoutMs:
+          params.roleConfig?.coldStartTimeoutMs ?? DEFAULT_COLD_START_TIMEOUT_MS,
         structuredOutputMode: params.roleConfig?.structuredOutputMode ?? 'auto',
         keepAlive: params.roleConfig?.keepAlive,
       }
@@ -453,14 +462,27 @@ export async function runSampleExtractionTest(params: {
     }));
 
     const approxOutputTokens = Math.max(12, Math.round(JSON.stringify(output).length / 4));
-    const tokensPerSec = Number(
+    detectedTokPerSec = Number(
       (approxOutputTokens / Math.max(latencyMs / 1000, 0.05)).toFixed(1)
     );
+    const speed = classifySpeedVerdict({
+      tokensPerSec: detectedTokPerSec,
+      latencyMs,
+    });
+    const reasoningWarning =
+      isReasoningModel && params.provider.type !== 'ollama'
+        ? 'This looks like a reasoning model; it will be slow for extraction'
+        : undefined;
 
     return {
       ok: true,
       latencyMs,
-      tokensPerSec,
+      tokensPerSec: detectedTokPerSec,
+      speedVerdict: speed.verdict,
+      speedMessage: speed.label,
+      recommendedAnalysisMode: speed.recommendedMode,
+      isReasoningModel,
+      reasoningWarning,
       sampleParagraph,
       facts: groundedFacts,
       entities,

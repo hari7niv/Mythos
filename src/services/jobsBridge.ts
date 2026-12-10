@@ -59,6 +59,48 @@ export const jobsBridge = {
     return EMPTY_SNAPSHOT(bookId);
   },
 
+  async retryJob(bookId: string, jobId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.retryJob) {
+      return window.electronAPI.jobs.retryJob(bookId, jobId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
+  async retryAllFailed(bookId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.retryAllFailed) {
+      return window.electronAPI.jobs.retryAllFailed(bookId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
+  async pauseQueue(bookId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.pauseQueue) {
+      return window.electronAPI.jobs.pauseQueue(bookId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
+  async resumeQueue(bookId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.resumeQueue) {
+      return window.electronAPI.jobs.resumeQueue(bookId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
+  async clearCompleted(bookId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.clearCompleted) {
+      return window.electronAPI.jobs.clearCompleted(bookId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
+  async reduceContextAndResume(bookId: string): Promise<JobQueueSnapshot> {
+    if (window.electronAPI?.jobs?.reduceContextAndResume) {
+      return window.electronAPI.jobs.reduceContextAndResume(bookId);
+    }
+    return EMPTY_SNAPSHOT(bookId);
+  },
+
   async getBookScanEstimate(bookId: string): Promise<BookScanEstimate> {
     if (window.electronAPI?.jobs?.getBookScanEstimate) {
       return window.electronAPI.jobs.getBookScanEstimate(bookId);

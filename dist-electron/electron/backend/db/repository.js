@@ -2020,6 +2020,7 @@ class SqliteBookRepository {
                     ...DEFAULT_GLOBAL_SETTINGS.typography,
                     ...(parsed.typography || {}),
                 },
+                analysisMode: parsed.analysisMode === 'on-chapter-save' ? 'on-chapter-save' : 'live',
             };
         }
         catch {

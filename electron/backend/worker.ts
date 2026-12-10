@@ -29,6 +29,7 @@ import type {
   TimelineFilterState,
   TimelineOrderMode,
   UpsertFactInput,
+  WarmupStatus,
 } from '../../src/types/studio';
 import {
   LATEST_SCHEMA_VERSION,
@@ -43,6 +44,7 @@ import {
 } from './importExport';
 import { answerAskStory } from './pipeline/askStory';
 import {
+  ExtractionWarmupManager,
   ModelsConfigStore,
   OllamaProvider,
   createProviderInstance,
@@ -100,9 +102,18 @@ export type WorkerMethod =
   | 'modelsTestSampleExtraction'
   | 'modelsCheckActiveHealth'
   | 'modelsPullOllamaModel'
+  | 'modelsWarmupExtraction'
+  | 'modelsBypassWarmup'
+  | 'modelsGetWarmupStatus'
   | 'jobsSyncParagraphs'
   | 'jobsRescanChapter'
   | 'jobsRescanBook'
+  | 'jobsRetryJob'
+  | 'jobsRetryAllFailed'
+  | 'jobsPauseQueue'
+  | 'jobsResumeQueue'
+  | 'jobsClearCompleted'
+  | 'jobsReduceContextAndResume'
   | 'jobsRebuildAnalysis'
   | 'jobsCancelRebuildAnalysis'
   | 'jobsResumeRebuildAnalysis'
@@ -227,6 +238,11 @@ export type WorkerEvent =
       type: 'event';
       channel: 'jobs:scanProgress';
       payload: BookScanProgress;
+    }
+  | {
+      type: 'event';
+      channel: 'models:warmupStatus';
+      payload: WarmupStatus;
     };
 
 const port = parentPort;
@@ -248,6 +264,17 @@ process.on('exit', () => {
   void languageTool.stop();
 });
 
+const warmupManager = new ExtractionWarmupManager({
+  onStatusChanged: (status) => {
+    const ev: WorkerEvent = {
+      type: 'event',
+      channel: 'models:warmupStatus',
+      payload: status,
+    };
+    port.postMessage(ev);
+  },
+});
+
 function getRoleProvider(roleName: ModelRole) {
   const cfg = modelsStore.readConfig();
   const role = cfg.roles[roleName];
@@ -265,6 +292,13 @@ function getRoleProvider(roleName: ModelRole) {
         onStructuredOutputFallback: (pid, model) => {
           modelsStore.recordStructuredOutputFallback(pid, model);
         },
+        onReasoningDetected: (pid, model) => {
+          modelsStore.recordReasoningDetected(pid, model);
+        },
+        onTokensPerSec: (pid, model, tokPerSec) => {
+          warmupManager.recordTokenRate(pid, model, tokPerSec);
+          modelsStore.recordMeasuredTokensPerSec(tokPerSec);
+        },
       }
     ),
     model: role.model,
@@ -272,8 +306,28 @@ function getRoleProvider(roleName: ModelRole) {
   };
 }
 
+async function warmupAssignedExtraction(opts?: {
+  force?: boolean;
+}): Promise<WarmupStatus> {
+  const rp = getRoleProvider('extraction');
+  if (!rp || !rp.model.trim()) {
+    return warmupManager.syncAssignment(rp?.provider.id || '', rp?.model || '');
+  }
+  const status = await warmupManager.ensureWarm({
+    provider: rp.provider,
+    model: rp.model,
+    roleConfig: rp.roleConfig,
+    force: opts?.force,
+  });
+  if (status.status === 'ready' || status.status === 'bypassed') {
+    jobQueue.resumePausedBooks(false);
+  }
+  return status;
+}
+
 const jobQueue = new JobQueue({
   repo,
+  warmupManager,
   onStatusChanged: (snapshot) => {
     const ev: WorkerEvent = {
       type: 'event',
@@ -370,6 +424,13 @@ function buildProvider(providerId: string) {
       promptOnlyModels: modelsStore.getPromptOnlyModelsForProvider(providerCfg.id),
       onStructuredOutputFallback: (pid, model) => {
         modelsStore.recordStructuredOutputFallback(pid, model);
+      },
+      onReasoningDetected: (pid, model) => {
+        modelsStore.recordReasoningDetected(pid, model);
+      },
+      onTokensPerSec: (pid, model, tokPerSec) => {
+        warmupManager.recordTokenRate(pid, model, tokPerSec);
+        modelsStore.recordMeasuredTokensPerSec(tokPerSec);
       },
     }
   );
@@ -498,6 +559,8 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       if (typeof args[1] === 'boolean') {
         keychainAvailableFlag = args[1];
       }
+      // Trigger warm-up of the assigned Extraction model on app start
+      void warmupAssignedExtraction().catch(() => {});
       return { ok: true };
     }
     case 'modelsGetSettings': {
@@ -554,12 +617,14 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
     }
     case 'modelsAssignRole': {
-      const config = modelsStore.assignRole(
-        args[0] as ModelRole,
-        args[1] as RoleAssignment
-      );
-      if (args[0] === 'extraction') {
-        jobQueue.resumePausedBooks();
+      const roleName = args[0] as ModelRole;
+      const assignment = args[1] as RoleAssignment;
+      const config = modelsStore.assignRole(roleName, assignment);
+      if (roleName === 'extraction') {
+        warmupManager.invalidate();
+        warmupManager.syncAssignment(assignment.providerId, assignment.model);
+        jobQueue.resumePausedBooks(true);
+        void warmupAssignedExtraction({ force: false }).catch(() => {});
       }
       return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
     }
@@ -617,9 +682,36 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
         typeof res.tokensPerSec === 'number' &&
         res.tokensPerSec > 0
       ) {
+        warmupManager.recordTokenRate(providerId, model, res.tokensPerSec);
+        warmupManager.markSucceeded(providerId, model, res.tokensPerSec);
         modelsStore.recordMeasuredTokensPerSec(res.tokensPerSec);
+        if (res.speedVerdict === 'too-slow') {
+          const curSettings = repo.getSettings();
+          if (curSettings.analysisMode !== 'on-chapter-save') {
+            repo.saveSettings({
+              ...curSettings,
+              analysisMode: 'on-chapter-save',
+            });
+          }
+        }
       }
       return res;
+    }
+    case 'modelsWarmupExtraction': {
+      const opts = (args[0] as { force?: boolean } | undefined) || undefined;
+      return warmupAssignedExtraction(opts);
+    }
+    case 'modelsBypassWarmup': {
+      const cfg = modelsStore.readConfig();
+      const ext = cfg.roles.extraction;
+      const status = warmupManager.bypass(ext?.providerId, ext?.model);
+      jobQueue.resumePausedBooks(false);
+      return status;
+    }
+    case 'modelsGetWarmupStatus': {
+      const cfg = modelsStore.readConfig();
+      const ext = cfg.roles.extraction;
+      return warmupManager.syncAssignment(ext?.providerId, ext?.model);
     }
     case 'modelsCheckActiveHealth': {
       const cfg = modelsStore.readConfig();
@@ -690,6 +782,28 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       return jobQueue.rescanChapter(args[0] as string, args[1] as number);
     case 'jobsRescanBook':
       return jobQueue.rescanBook(args[0] as string);
+    case 'jobsRetryJob':
+      return jobQueue.retryJob(args[0] as string, args[1] as string);
+    case 'jobsRetryAllFailed':
+      return jobQueue.retryAllFailed(args[0] as string);
+    case 'jobsPauseQueue':
+      return jobQueue.pauseQueue(args[0] as string);
+    case 'jobsResumeQueue':
+      return jobQueue.resumeQueue(args[0] as string);
+    case 'jobsClearCompleted':
+      return jobQueue.clearCompleted(args[0] as string);
+    case 'jobsReduceContextAndResume': {
+      const bookId = args[0] as string;
+      const cfg = modelsStore.readConfig();
+      const curExt = cfg.roles.extraction;
+      const curCtx = curExt?.contextLength ?? 8192;
+      const nextCtx = Math.max(2048, Math.floor(curCtx / 2));
+      modelsStore.assignRole('extraction', {
+        ...curExt,
+        contextLength: nextCtx,
+      });
+      return jobQueue.resumeQueue(bookId);
+    }
     case 'jobsRebuildAnalysis':
       return jobQueue.startRebuildAnalysis(args[0] as string);
     case 'jobsCancelRebuildAnalysis':

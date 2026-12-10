@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.setGlobalNetworkBlocked = exports.normalizeTrustedHostEntry = exports.isTrustedLanHostUrl = exports.isLocalhostUrl = exports.isGlobalNetworkBlocked = exports.getHostFromUrl = exports.fetchWithTimeout = exports.assertEndpointAllowed = exports.NetworkBlockedError = exports.LocalOnlyBlockedError = exports.createProviderInstance = exports.ModelsConfigStore = exports.OpenAICompatibleProvider = exports.testRoleAssignment = exports.runSampleExtractionTest = exports.recommendExtractionModel = exports.recommendEmbeddingModel = exports.detectLocalProviders = exports.SAMPLE_ONBOARDING_PARAGRAPH = exports.DEFAULT_OLLAMA_LOOPBACK_URL = exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = exports.OllamaProvider = exports.zodToCleanJsonSchema = exports.stripThinkingBlocks = exports.repairAndParseJson = exports.generateValidatedJSON = exports.createStreamThinkFilter = exports.withTransientRetry = exports.classifyProviderError = exports.ProviderClassifiedError = exports.withProviderConcurrencyLock = exports.AnthropicProvider = void 0;
+exports.setGlobalNetworkBlocked = exports.normalizeTrustedHostEntry = exports.isTrustedLanHostUrl = exports.isLocalhostUrl = exports.isGlobalNetworkBlocked = exports.getHostFromUrl = exports.fetchWithTimeout = exports.assertEndpointAllowed = exports.NetworkBlockedError = exports.LocalOnlyBlockedError = exports.resolveRoleTimeoutMs = exports.isLikelyThinkingModelName = exports.formatReadableErrorReason = exports.computeAdaptiveTimeoutMs = exports.classifySpeedVerdict = exports.DEFAULT_MIN_TIMEOUT_MS = exports.DEFAULT_MAX_TIMEOUT_MS = exports.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS = exports.DEFAULT_COLD_START_TIMEOUT_MS = exports.ExtractionWarmupManager = exports.createProviderInstance = exports.ModelsConfigStore = exports.OpenAICompatibleProvider = exports.testRoleAssignment = exports.runSampleExtractionTest = exports.recommendExtractionModel = exports.recommendEmbeddingModel = exports.detectLocalProviders = exports.SAMPLE_ONBOARDING_PARAGRAPH = exports.DEFAULT_OLLAMA_LOOPBACK_URL = exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = exports.OllamaProvider = exports.zodToCleanJsonSchema = exports.stripThinkingBlocks = exports.repairAndParseJson = exports.generateValidatedJSON = exports.createStreamThinkFilter = exports.withTransientRetry = exports.classifyProviderError = exports.ProviderClassifiedError = exports.withProviderConcurrencyLock = exports.AnthropicProvider = void 0;
 var anthropic_1 = require("./anthropic");
 Object.defineProperty(exports, "AnthropicProvider", { enumerable: true, get: function () { return anthropic_1.AnthropicProvider; } });
 var concurrency_1 = require("./concurrency");
@@ -31,6 +31,18 @@ Object.defineProperty(exports, "OpenAICompatibleProvider", { enumerable: true, g
 var registry_1 = require("./registry");
 Object.defineProperty(exports, "ModelsConfigStore", { enumerable: true, get: function () { return registry_1.ModelsConfigStore; } });
 Object.defineProperty(exports, "createProviderInstance", { enumerable: true, get: function () { return registry_1.createProviderInstance; } });
+var warmup_1 = require("./warmup");
+Object.defineProperty(exports, "ExtractionWarmupManager", { enumerable: true, get: function () { return warmup_1.ExtractionWarmupManager; } });
+var timeouts_1 = require("./timeouts");
+Object.defineProperty(exports, "DEFAULT_COLD_START_TIMEOUT_MS", { enumerable: true, get: function () { return timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS; } });
+Object.defineProperty(exports, "DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS", { enumerable: true, get: function () { return timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS; } });
+Object.defineProperty(exports, "DEFAULT_MAX_TIMEOUT_MS", { enumerable: true, get: function () { return timeouts_1.DEFAULT_MAX_TIMEOUT_MS; } });
+Object.defineProperty(exports, "DEFAULT_MIN_TIMEOUT_MS", { enumerable: true, get: function () { return timeouts_1.DEFAULT_MIN_TIMEOUT_MS; } });
+Object.defineProperty(exports, "classifySpeedVerdict", { enumerable: true, get: function () { return timeouts_1.classifySpeedVerdict; } });
+Object.defineProperty(exports, "computeAdaptiveTimeoutMs", { enumerable: true, get: function () { return timeouts_1.computeAdaptiveTimeoutMs; } });
+Object.defineProperty(exports, "formatReadableErrorReason", { enumerable: true, get: function () { return timeouts_1.formatReadableErrorReason; } });
+Object.defineProperty(exports, "isLikelyThinkingModelName", { enumerable: true, get: function () { return timeouts_1.isLikelyThinkingModelName; } });
+Object.defineProperty(exports, "resolveRoleTimeoutMs", { enumerable: true, get: function () { return timeouts_1.resolveRoleTimeoutMs; } });
 var types_1 = require("./types");
 Object.defineProperty(exports, "LocalOnlyBlockedError", { enumerable: true, get: function () { return types_1.LocalOnlyBlockedError; } });
 Object.defineProperty(exports, "NetworkBlockedError", { enumerable: true, get: function () { return types_1.NetworkBlockedError; } });

@@ -56,6 +56,19 @@ export interface LLMProvider {
   ): Promise<string>;
   embed(texts: string[], opts?: EmbedOptions): Promise<number[][]>;
   health(signal?: AbortSignal): Promise<ProviderHealth>;
+  warmupModel?: (
+    model: string,
+    opts?: {
+      contextLength?: number;
+      keepAlive?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    }
+  ) => Promise<{ ok: boolean; latencyMs: number; tokensPerSec?: number }>;
+  checkModelLoadedState?: (
+    model: string,
+    signal?: AbortSignal
+  ) => Promise<'loaded' | 'not-loaded' | 'unknown'>;
 }
 
 export class LocalOnlyBlockedError extends Error {

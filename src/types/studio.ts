@@ -229,11 +229,14 @@ export interface LanguageToolStatus {
   downloadHint?: string;
 }
 
+export type AnalysisMode = 'live' | 'on-chapter-save';
+
 export interface GlobalSettings {
   theme: ThemeMode;
   typography: TypographySettings;
   contradictionThreshold?: number;
   spellGrammar?: SpellGrammarSettings;
+  analysisMode?: AnalysisMode;
 }
 
 export type TimelineOrderMode = 'story' | 'reading';
@@ -700,6 +703,9 @@ export interface RoleAssignment {
   maxOutputTokens?: number;
   temperature?: number;
   requestTimeoutMs?: number;
+  coldStartTimeoutMs?: number;
+  minTimeoutMs?: number;
+  maxTimeoutMs?: number;
   structuredOutputMode?: StructuredOutputMode;
   keepAlive?: string;
 }
@@ -746,7 +752,7 @@ export interface DiagnosticsReport {
     pendingCount: number;
     runningCount: number;
     failedCount: number;
-    pausedReason?: 'no-model' | 'model-unreachable' | null;
+    pausedReason?: QueuePauseReason | null;
     pausedMessage?: string | null;
   };
   database: {
@@ -773,6 +779,34 @@ export interface PrivacyStatusReport {
   telemetryEnabled: false;
 }
 
+export type WarmupStatusState =
+  | 'idle'
+  | 'loading'
+  | 'ready'
+  | 'not-loaded'
+  | 'failed'
+  | 'bypassed';
+
+export interface WarmupStatus {
+  status: WarmupStatusState;
+  providerId: string;
+  model: string;
+  message: string;
+  latencyMs?: number;
+  tokensPerSec?: number;
+  updatedAt: string;
+}
+
+export type ModelSpeedVerdict = 'fast' | 'background' | 'too-slow';
+
+export type QueuePauseReason =
+  | 'no-model'
+  | 'model-unreachable'
+  | 'model-not-loaded'
+  | 'user-paused'
+  | 'too-slow'
+  | 'warmup-required';
+
 export interface ModelsSettingsState {
   localOnly: boolean;
   blockAllNetwork: boolean;
@@ -782,6 +816,8 @@ export interface ModelsSettingsState {
   providers: ProviderConfigPublic[];
   roles: Record<ModelRole, RoleAssignment>;
   structuredOutputWarnings?: Record<string, boolean>;
+  reasoningWarnings?: Record<string, boolean>;
+  measuredTokensPerSec?: number;
 }
 
 export interface DetectedLocalProvider {
@@ -809,6 +845,11 @@ export interface OnboardingExtractionTestResult {
   ok: boolean;
   latencyMs: number;
   tokensPerSec?: number;
+  speedVerdict?: ModelSpeedVerdict;
+  speedMessage?: string;
+  recommendedAnalysisMode?: AnalysisMode;
+  isReasoningModel?: boolean;
+  reasoningWarning?: string;
   sampleParagraph: string;
   facts: Array<{ entity: string; attribute: string; value: string; evidence: string }>;
   entities: Array<{ surface: string; category: string }>;
@@ -866,12 +907,18 @@ export interface JobSummary {
   id: string;
   type: string;
   sceneId?: string;
+  sceneTitle?: string;
+  chapterNumber?: number;
   paragraphId?: string;
   paragraphIdx?: number;
+  textPreview?: string;
   status: JobStatus;
   priority: number;
   attempts: number;
+  maxAttempts?: number;
   error?: string;
+  errorReason?: string;
+  startedAt?: string;
   createdAt: string;
 }
 
@@ -880,8 +927,15 @@ export interface JobQueueSnapshot {
   pendingCount: number;
   runningCount: number;
   failedCount: number;
-  pausedReason?: 'no-model' | 'model-unreachable' | null;
+  completedCount?: number;
+  pausedReason?: QueuePauseReason | null;
   pausedMessage?: string | null;
+  activeModel?: string;
+  activeProviderId?: string;
+  activeProviderName?: string;
+  tokensPerSec?: number | null;
+  warmupState?: WarmupStatus;
+  consecutiveTimeouts?: number;
   jobs: JobSummary[];
 }
 
@@ -1036,7 +1090,7 @@ export interface BookScanProgress {
   totalParagraphs: number;
   completedParagraphs: number;
   percent: number;
-  pausedReason?: 'no-model' | 'model-unreachable' | 'user' | null;
+  pausedReason?: QueuePauseReason | 'user' | null;
   pausedMessage?: string | null;
   chapters: BookScanChapterProgress[];
   unreviewedEntityCount: number;
@@ -1167,11 +1221,21 @@ export interface ElectronAPI {
       model: string
     ) => Promise<{ ok: boolean; error?: string }>;
     onPullProgress: (cb: (progress: OllamaPullProgress) => void) => () => void;
+    warmupExtraction: (opts?: { force?: boolean }) => Promise<WarmupStatus>;
+    bypassWarmup: () => Promise<WarmupStatus>;
+    getWarmupStatus: () => Promise<WarmupStatus>;
+    onWarmupStatus: (cb: (status: WarmupStatus) => void) => () => void;
   };
   jobs: {
     syncParagraphs: (payload: SyncParagraphsPayload) => Promise<JobQueueSnapshot>;
     rescanChapter: (bookId: string, chapterNumber: number) => Promise<JobQueueSnapshot>;
     rescanBook: (bookId: string) => Promise<JobQueueSnapshot>;
+    retryJob: (bookId: string, jobId: string) => Promise<JobQueueSnapshot>;
+    retryAllFailed: (bookId: string) => Promise<JobQueueSnapshot>;
+    pauseQueue: (bookId: string) => Promise<JobQueueSnapshot>;
+    resumeQueue: (bookId: string) => Promise<JobQueueSnapshot>;
+    clearCompleted: (bookId: string) => Promise<JobQueueSnapshot>;
+    reduceContextAndResume: (bookId: string) => Promise<JobQueueSnapshot>;
     getBookScanEstimate: (bookId: string) => Promise<BookScanEstimate>;
     startBookScan: (
       bookId: string,

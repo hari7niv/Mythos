@@ -159,6 +159,7 @@ const GlobalSettingsSchema = z.object({
       languageToolJarPath: z.string().max(1024).optional(),
     })
     .optional(),
+  analysisMode: z.enum(['live', 'on-chapter-save']).optional(),
 });
 
 const BookRecordSchema = z
@@ -189,6 +190,9 @@ const RoleAssignmentSchema = z.object({
   maxOutputTokens: z.number().int().min(64).max(128_000).optional(),
   temperature: z.number().finite().min(0).max(2).optional(),
   requestTimeoutMs: z.number().int().min(1000).max(600_000).optional(),
+  coldStartTimeoutMs: z.number().int().min(5000).max(900_000).optional(),
+  minTimeoutMs: z.number().int().min(1000).max(600_000).optional(),
+  maxTimeoutMs: z.number().int().min(2000).max(900_000).optional(),
   structuredOutputMode: z
     .enum(['auto', 'strict-schema', 'prompt-only'])
     .optional(),
@@ -324,6 +328,12 @@ export const IPC_CHANNEL_SCHEMAS = {
   'models:testSampleExtraction': z.tuple([IdSchema, ShortStringSchema]),
   'models:checkActiveHealth': z.tuple([]),
   'models:pullOllamaModel': z.tuple([IdSchema, ShortStringSchema]),
+  'models:warmupExtraction': z.union([
+    z.tuple([]),
+    z.tuple([z.object({ force: z.boolean().optional() }).optional()]),
+  ]),
+  'models:bypassWarmup': z.tuple([]),
+  'models:getWarmupStatus': z.tuple([]),
 
   'jobs:syncParagraphs': z.tuple([
     z.object({
@@ -343,6 +353,12 @@ export const IPC_CHANNEL_SCHEMAS = {
   ]),
   'jobs:rescanChapter': z.tuple([IdSchema, z.number().int().min(0).max(10000)]),
   'jobs:rescanBook': z.tuple([IdSchema]),
+  'jobs:retryJob': z.tuple([IdSchema, IdSchema]),
+  'jobs:retryAllFailed': z.tuple([IdSchema]),
+  'jobs:pauseQueue': z.tuple([IdSchema]),
+  'jobs:resumeQueue': z.tuple([IdSchema]),
+  'jobs:clearCompleted': z.tuple([IdSchema]),
+  'jobs:reduceContextAndResume': z.tuple([IdSchema]),
   'jobs:rebuildAnalysis': z.tuple([IdSchema]),
   'jobs:cancelRebuildAnalysis': z.tuple([IdSchema]),
   'jobs:resumeRebuildAnalysis': z.tuple([IdSchema]),

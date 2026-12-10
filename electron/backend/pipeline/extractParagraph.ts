@@ -16,6 +16,10 @@ import {
   upsertFact,
 } from '../facts';
 import { ProviderClassifiedError } from '../providers/errors';
+import {
+  DEFAULT_COLD_START_TIMEOUT_MS,
+  DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+} from '../providers/timeouts';
 import type { LLMProvider } from '../providers/types';
 import { buildExtractionContextPack } from './contextPack';
 
@@ -70,6 +74,7 @@ export type ExtractionOutput = z.infer<typeof ExtractionOutputSchema>;
 
 export interface ExtractionRunResult {
   extracted: boolean;
+  failureKind?: 'stale' | 'invalid-output';
   droppedUngroundedCount: number;
   factsWritten: number;
   eventsWritten: number;
@@ -155,6 +160,8 @@ export async function extractAndPersistParagraph(params: {
   textHash: string;
   registry?: AttributeRegistryConfig;
   roleConfig?: Partial<RoleAssignment>;
+  timeoutOverrideMs?: number;
+  contextScale?: number;
   mode?: ScanMode;
   signal?: AbortSignal;
   logger?: (msg: string) => void;
@@ -178,6 +185,7 @@ export async function extractAndPersistParagraph(params: {
   if (!pRow || pRow.text_hash !== textHash) {
     return {
       extracted: false,
+      failureKind: 'stale',
       droppedUngroundedCount: 0,
       factsWritten: 0,
       eventsWritten: 0,
@@ -186,10 +194,20 @@ export async function extractAndPersistParagraph(params: {
     };
   }
 
-  const initialCtxLen = roleConfig?.contextLength ?? 8192;
-  const maxOutTokens = roleConfig?.maxOutputTokens ?? 1500;
+  const baseCtxLen = roleConfig?.contextLength ?? 8192;
+  const scale =
+    typeof params.contextScale === 'number' && params.contextScale > 0
+      ? Math.min(1, params.contextScale)
+      : 1;
+  const initialCtxLen =
+    scale < 1 ? Math.max(1200, Math.round(baseCtxLen * scale)) : baseCtxLen;
+  const maxOutTokens =
+    roleConfig?.maxOutputTokens ?? DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS;
   const temp = roleConfig?.temperature ?? 0.1;
-  const timeoutMs = roleConfig?.requestTimeoutMs;
+  const timeoutMs =
+    params.timeoutOverrideMs ??
+    roleConfig?.requestTimeoutMs ??
+    DEFAULT_COLD_START_TIMEOUT_MS;
   const structuredOutputMode: StructuredOutputMode =
     roleConfig?.structuredOutputMode ?? 'auto';
   const keepAlive = roleConfig?.keepAlive;
@@ -230,7 +248,7 @@ export async function extractAndPersistParagraph(params: {
       err instanceof ProviderClassifiedError &&
       err.kind === 'context-overflow'
     ) {
-      const smallerCtxLen = Math.max(1500, Math.floor(initialCtxLen * 0.5));
+      const smallerCtxLen = Math.max(1200, Math.floor(initialCtxLen * 0.5));
       contextPack = buildExtractionContextPack(
         db,
         sceneId,
@@ -238,7 +256,7 @@ export async function extractAndPersistParagraph(params: {
         pRow.text,
         {
           contextLength: smallerCtxLen,
-          maxOutputTokens: Math.min(maxOutTokens, 800),
+          maxOutputTokens: Math.min(maxOutTokens, DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
           schemaTokens: 550,
         }
       );
@@ -251,7 +269,7 @@ export async function extractAndPersistParagraph(params: {
         {
           model,
           temperature: temp,
-          maxTokens: Math.min(maxOutTokens, 800),
+          maxTokens: Math.min(maxOutTokens, DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
           contextLength: smallerCtxLen,
           timeoutMs,
           structuredOutputMode,
@@ -267,6 +285,7 @@ export async function extractAndPersistParagraph(params: {
   if (!rawOutput) {
     return {
       extracted: false,
+      failureKind: 'invalid-output',
       droppedUngroundedCount: 0,
       factsWritten: 0,
       eventsWritten: 0,

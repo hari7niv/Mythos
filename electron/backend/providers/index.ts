@@ -31,6 +31,18 @@ export {
   type StoredModelsConfig,
   type StoredProviderConfig,
 } from './registry';
+export { ExtractionWarmupManager } from './warmup';
+export {
+  DEFAULT_COLD_START_TIMEOUT_MS,
+  DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+  DEFAULT_MAX_TIMEOUT_MS,
+  DEFAULT_MIN_TIMEOUT_MS,
+  classifySpeedVerdict,
+  computeAdaptiveTimeoutMs,
+  formatReadableErrorReason,
+  isLikelyThinkingModelName,
+  resolveRoleTimeoutMs,
+} from './timeouts';
 export {
   LocalOnlyBlockedError,
   NetworkBlockedError,

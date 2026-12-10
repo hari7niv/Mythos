@@ -96,6 +96,9 @@ function getBackend() {
         client.onPullProgress((progress) => {
             mainWindow?.webContents.send('models:pullProgress', progress);
         });
+        client.onWarmupStatus((status) => {
+            mainWindow?.webContents.send('models:warmupStatus', status);
+        });
         client.onJobStatusChanged((snapshot) => {
             mainWindow?.webContents.send('jobs:statusChanged', snapshot);
         });
@@ -430,9 +433,18 @@ function registerIpcHandlers() {
     secureHandle('models:testSampleExtraction', (providerId, model) => backend.modelsTestSampleExtraction(providerId, model));
     secureHandle('models:checkActiveHealth', () => backend.modelsCheckActiveHealth());
     secureHandle('models:pullOllamaModel', (providerId, model) => backend.modelsPullOllamaModel(providerId, model));
+    secureHandle('models:warmupExtraction', (opts) => backend.modelsWarmupExtraction(opts || undefined));
+    secureHandle('models:bypassWarmup', () => backend.modelsBypassWarmup());
+    secureHandle('models:getWarmupStatus', () => backend.modelsGetWarmupStatus());
     secureHandle('jobs:syncParagraphs', (payload) => backend.jobsSyncParagraphs(payload));
     secureHandle('jobs:rescanChapter', (bookId, chapterNumber) => backend.jobsRescanChapter(bookId, chapterNumber));
     secureHandle('jobs:rescanBook', (bookId) => backend.jobsRescanBook(bookId));
+    secureHandle('jobs:retryJob', (bookId, jobId) => backend.jobsRetryJob(bookId, jobId));
+    secureHandle('jobs:retryAllFailed', (bookId) => backend.jobsRetryAllFailed(bookId));
+    secureHandle('jobs:pauseQueue', (bookId) => backend.jobsPauseQueue(bookId));
+    secureHandle('jobs:resumeQueue', (bookId) => backend.jobsResumeQueue(bookId));
+    secureHandle('jobs:clearCompleted', (bookId) => backend.jobsClearCompleted(bookId));
+    secureHandle('jobs:reduceContextAndResume', (bookId) => backend.jobsReduceContextAndResume(bookId));
     secureHandle('jobs:rebuildAnalysis', (bookId) => backend.jobsRebuildAnalysis(bookId));
     secureHandle('jobs:cancelRebuildAnalysis', (bookId) => backend.jobsCancelRebuildAnalysis(bookId));
     secureHandle('jobs:resumeRebuildAnalysis', (bookId) => backend.jobsResumeRebuildAnalysis(bookId));

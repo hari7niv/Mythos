@@ -13,6 +13,7 @@ const zod_1 = require("zod");
 const issues_1 = require("../db/issues");
 const facts_1 = require("../facts");
 const errors_1 = require("../providers/errors");
+const timeouts_1 = require("../providers/timeouts");
 const contextPack_1 = require("./contextPack");
 exports.ExtractionOutputSchema = zod_1.z.object({
     entities_mentioned: zod_1.z.array(zod_1.z.object({
@@ -114,6 +115,7 @@ async function extractAndPersistParagraph(params) {
     if (!pRow || pRow.text_hash !== textHash) {
         return {
             extracted: false,
+            failureKind: 'stale',
             droppedUngroundedCount: 0,
             factsWritten: 0,
             eventsWritten: 0,
@@ -121,10 +123,16 @@ async function extractAndPersistParagraph(params) {
             suggestedCreated: 0,
         };
     }
-    const initialCtxLen = roleConfig?.contextLength ?? 8192;
-    const maxOutTokens = roleConfig?.maxOutputTokens ?? 1500;
+    const baseCtxLen = roleConfig?.contextLength ?? 8192;
+    const scale = typeof params.contextScale === 'number' && params.contextScale > 0
+        ? Math.min(1, params.contextScale)
+        : 1;
+    const initialCtxLen = scale < 1 ? Math.max(1200, Math.round(baseCtxLen * scale)) : baseCtxLen;
+    const maxOutTokens = roleConfig?.maxOutputTokens ?? timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS;
     const temp = roleConfig?.temperature ?? 0.1;
-    const timeoutMs = roleConfig?.requestTimeoutMs;
+    const timeoutMs = params.timeoutOverrideMs ??
+        roleConfig?.requestTimeoutMs ??
+        timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS;
     const structuredOutputMode = roleConfig?.structuredOutputMode ?? 'auto';
     const keepAlive = roleConfig?.keepAlive;
     let contextPack = (0, contextPack_1.buildExtractionContextPack)(db, sceneId, paragraphIdx, pRow.text, {
@@ -151,10 +159,10 @@ async function extractAndPersistParagraph(params) {
     catch (err) {
         if (err instanceof errors_1.ProviderClassifiedError &&
             err.kind === 'context-overflow') {
-            const smallerCtxLen = Math.max(1500, Math.floor(initialCtxLen * 0.5));
+            const smallerCtxLen = Math.max(1200, Math.floor(initialCtxLen * 0.5));
             contextPack = (0, contextPack_1.buildExtractionContextPack)(db, sceneId, paragraphIdx, pRow.text, {
                 contextLength: smallerCtxLen,
-                maxOutputTokens: Math.min(maxOutTokens, 800),
+                maxOutputTokens: Math.min(maxOutTokens, timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
                 schemaTokens: 550,
             });
             rawOutput = await provider.generateJSON(exports.ExtractionOutputSchema, [
@@ -163,7 +171,7 @@ async function extractAndPersistParagraph(params) {
             ], {
                 model,
                 temperature: temp,
-                maxTokens: Math.min(maxOutTokens, 800),
+                maxTokens: Math.min(maxOutTokens, timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
                 contextLength: smallerCtxLen,
                 timeoutMs,
                 structuredOutputMode,
@@ -178,6 +186,7 @@ async function extractAndPersistParagraph(params) {
     if (!rawOutput) {
         return {
             extracted: false,
+            failureKind: 'invalid-output',
             droppedUngroundedCount: 0,
             factsWritten: 0,
             eventsWritten: 0,

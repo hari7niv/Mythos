@@ -58,6 +58,7 @@ import type {
   TimelineFilterState,
   TimelineOrderMode,
   UpsertFactInput,
+  WarmupStatus,
   WorkerStatusEvent,
 } from '../../src/types/studio';
 import type { FtsSearchHit } from './db';
@@ -117,6 +118,7 @@ export class BackendClient {
     }
   >();
   private pullListeners = new Set<(progress: OllamaPullProgress) => void>();
+  private warmupListeners = new Set<(status: WarmupStatus) => void>();
   private jobStatusListeners = new Set<(snapshot: JobQueueSnapshot) => void>();
   private timeSuggestionListeners = new Set<(suggestion: SceneTimeSuggestion) => void>();
   private suggestedEntityListeners = new Set<
@@ -176,6 +178,8 @@ export class BackendClient {
       if (msg.type === 'event') {
         if (msg.channel === 'models:pullProgress') {
           this.pullListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'models:warmupStatus') {
+          this.warmupListeners.forEach((cb) => cb(msg.payload));
         } else if (msg.channel === 'jobs:statusChanged') {
           this.jobStatusListeners.forEach((cb) => cb(msg.payload));
         } else if (msg.channel === 'storyTime:suggestion') {
@@ -348,6 +352,13 @@ export class BackendClient {
     this.pullListeners.add(cb);
     return () => {
       this.pullListeners.delete(cb);
+    };
+  }
+
+  onWarmupStatus(cb: (status: WarmupStatus) => void): () => void {
+    this.warmupListeners.add(cb);
+    return () => {
+      this.warmupListeners.delete(cb);
     };
   }
 
@@ -644,10 +655,26 @@ export class BackendClient {
   ): Promise<OnboardingExtractionTestResult> {
     return this.callWithTimeout<OnboardingExtractionTestResult>(
       'modelsTestSampleExtraction',
-      Math.max(this.callTimeoutMs, 60_000),
+      Math.max(this.callTimeoutMs, 195_000),
       providerId,
       model
     );
+  }
+
+  modelsWarmupExtraction(opts?: { force?: boolean }): Promise<WarmupStatus> {
+    return this.callWithTimeout<WarmupStatus>(
+      'modelsWarmupExtraction',
+      Math.max(this.callTimeoutMs, 195_000),
+      opts
+    );
+  }
+
+  modelsBypassWarmup(): Promise<WarmupStatus> {
+    return this.call<WarmupStatus>('modelsBypassWarmup');
+  }
+
+  modelsGetWarmupStatus(): Promise<WarmupStatus> {
+    return this.call<WarmupStatus>('modelsGetWarmupStatus');
   }
 
   modelsCheckActiveHealth(): Promise<ProviderHealth> {
@@ -675,6 +702,30 @@ export class BackendClient {
 
   jobsRescanBook(bookId: string): Promise<JobQueueSnapshot> {
     return this.call<JobQueueSnapshot>('jobsRescanBook', bookId);
+  }
+
+  jobsRetryJob(bookId: string, jobId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsRetryJob', bookId, jobId);
+  }
+
+  jobsRetryAllFailed(bookId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsRetryAllFailed', bookId);
+  }
+
+  jobsPauseQueue(bookId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsPauseQueue', bookId);
+  }
+
+  jobsResumeQueue(bookId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsResumeQueue', bookId);
+  }
+
+  jobsClearCompleted(bookId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsClearCompleted', bookId);
+  }
+
+  jobsReduceContextAndResume(bookId: string): Promise<JobQueueSnapshot> {
+    return this.call<JobQueueSnapshot>('jobsReduceContextAndResume', bookId);
   }
 
   jobsRebuildAnalysis(bookId: string): Promise<RebuildProgressEvent> {

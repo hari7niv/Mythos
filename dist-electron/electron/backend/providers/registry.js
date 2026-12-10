@@ -11,6 +11,7 @@ const secrets_1 = require("../secrets");
 const anthropic_1 = require("./anthropic");
 const ollama_1 = require("./ollama");
 const openaiCompatible_1 = require("./openaiCompatible");
+const timeouts_1 = require("./timeouts");
 const types_1 = require("./types");
 const DEFAULT_MODELS_CONFIG = {
     localOnly: true,
@@ -23,9 +24,12 @@ const DEFAULT_MODELS_CONFIG = {
             providerId: '',
             model: '',
             contextLength: 8192,
-            maxOutputTokens: 1500,
+            maxOutputTokens: timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
             temperature: 0.1,
             requestTimeoutMs: 45000,
+            coldStartTimeoutMs: timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
+            minTimeoutMs: timeouts_1.DEFAULT_MIN_TIMEOUT_MS,
+            maxTimeoutMs: timeouts_1.DEFAULT_MAX_TIMEOUT_MS,
             structuredOutputMode: 'auto',
             keepAlive: '30m',
         },
@@ -33,9 +37,12 @@ const DEFAULT_MODELS_CONFIG = {
             providerId: '',
             model: '',
             contextLength: 8192,
-            maxOutputTokens: 1500,
+            maxOutputTokens: timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
             temperature: 0.1,
             requestTimeoutMs: 45000,
+            coldStartTimeoutMs: timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
+            minTimeoutMs: timeouts_1.DEFAULT_MIN_TIMEOUT_MS,
+            maxTimeoutMs: timeouts_1.DEFAULT_MAX_TIMEOUT_MS,
             structuredOutputMode: 'auto',
             keepAlive: '30m',
         },
@@ -46,6 +53,9 @@ const DEFAULT_MODELS_CONFIG = {
             maxOutputTokens: 1500,
             temperature: 0.2,
             requestTimeoutMs: 60000,
+            coldStartTimeoutMs: timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
+            minTimeoutMs: timeouts_1.DEFAULT_MIN_TIMEOUT_MS,
+            maxTimeoutMs: timeouts_1.DEFAULT_MAX_TIMEOUT_MS,
             structuredOutputMode: 'auto',
             keepAlive: '30m',
         },
@@ -54,9 +64,13 @@ const DEFAULT_MODELS_CONFIG = {
             model: '',
             contextLength: 8192,
             requestTimeoutMs: 30000,
+            coldStartTimeoutMs: timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
+            minTimeoutMs: timeouts_1.DEFAULT_MIN_TIMEOUT_MS,
+            maxTimeoutMs: timeouts_1.DEFAULT_MAX_TIMEOUT_MS,
         },
     },
     structuredOutputWarnings: {},
+    reasoningWarnings: {},
 };
 function normalizeRoleAssignment(role, raw) {
     const def = DEFAULT_MODELS_CONFIG.roles[role];
@@ -64,11 +78,16 @@ function normalizeRoleAssignment(role, raw) {
         providerId: raw?.providerId ?? def.providerId,
         model: raw?.model ?? def.model,
         contextLength: raw?.contextLength ?? def.contextLength ?? 8192,
-        maxOutputTokens: raw?.maxOutputTokens ?? def.maxOutputTokens ?? 1500,
+        maxOutputTokens: raw?.maxOutputTokens ??
+            def.maxOutputTokens ??
+            (role === 'askStory' ? 1500 : timeouts_1.DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
         temperature: raw?.temperature ?? def.temperature ?? (role === 'askStory' ? 0.2 : 0.1),
         requestTimeoutMs: raw?.requestTimeoutMs ??
             def.requestTimeoutMs ??
             (role === 'askStory' ? 60000 : 45000),
+        coldStartTimeoutMs: raw?.coldStartTimeoutMs ?? def.coldStartTimeoutMs ?? timeouts_1.DEFAULT_COLD_START_TIMEOUT_MS,
+        minTimeoutMs: raw?.minTimeoutMs ?? def.minTimeoutMs ?? timeouts_1.DEFAULT_MIN_TIMEOUT_MS,
+        maxTimeoutMs: raw?.maxTimeoutMs ?? def.maxTimeoutMs ?? timeouts_1.DEFAULT_MAX_TIMEOUT_MS,
         structuredOutputMode: raw?.structuredOutputMode ?? def.structuredOutputMode ?? 'auto',
         keepAlive: raw?.keepAlive ?? def.keepAlive ?? '30m',
     };
@@ -81,6 +100,8 @@ function createProviderInstance(config, apiKey, localOnly, options) {
             baseUrl: config.baseUrl,
             localOnly,
             trustedLanHosts: options?.trustedLanHosts,
+            onReasoningDetected: options?.onReasoningDetected,
+            onTokensPerSec: options?.onTokensPerSec,
         });
     }
     if (config.type === 'anthropic') {
@@ -102,6 +123,8 @@ function createProviderInstance(config, apiKey, localOnly, options) {
         trustedLanHosts: options?.trustedLanHosts,
         promptOnlyModels: options?.promptOnlyModels,
         onStructuredOutputFallback: options?.onStructuredOutputFallback,
+        onReasoningDetected: options?.onReasoningDetected,
+        onTokensPerSec: options?.onTokensPerSec,
     });
 }
 class ModelsConfigStore {
@@ -132,6 +155,7 @@ class ModelsConfigStore {
                     embeddings: normalizeRoleAssignment('embeddings', parsed.roles?.embeddings),
                 },
                 structuredOutputWarnings: parsed.structuredOutputWarnings || {},
+                reasoningWarnings: parsed.reasoningWarnings || {},
             };
         }
         catch {
@@ -166,6 +190,8 @@ class ModelsConfigStore {
             providers,
             roles: config.roles,
             structuredOutputWarnings: config.structuredOutputWarnings || {},
+            reasoningWarnings: config.reasoningWarnings || {},
+            measuredTokensPerSec: config.measuredTokensPerSec,
         };
     }
     setBlockAllNetwork(blockAllNetwork) {
@@ -272,7 +298,23 @@ class ModelsConfigStore {
         if (!Number.isFinite(tokPerSec) || tokPerSec <= 0)
             return;
         const current = this.readConfig();
-        current.measuredTokensPerSec = Number(tokPerSec.toFixed(1));
+        const prev = current.measuredTokensPerSec;
+        const smoothed = typeof prev === 'number' && prev > 0
+            ? prev * 0.6 + tokPerSec * 0.4
+            : tokPerSec;
+        current.measuredTokensPerSec = Number(smoothed.toFixed(1));
+        this.writeConfig(current);
+    }
+    recordReasoningDetected(providerId, model) {
+        if (!providerId || !model)
+            return;
+        const current = this.readConfig();
+        const warnings = { ...(current.reasoningWarnings || {}) };
+        const key = `${providerId}::${model}`;
+        if (warnings[key])
+            return;
+        warnings[key] = true;
+        current.reasoningWarnings = warnings;
         this.writeConfig(current);
     }
     getPromptOnlyModelsForProvider(providerId) {

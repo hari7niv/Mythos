@@ -15,11 +15,13 @@ import {
   modelsBridge,
   normalizeTrustedLanHost,
 } from '@/services/modelsBridge';
+import { useStudioStore } from '@/store/useStudioStore';
 import type {
   ModelInfo,
   ModelRole,
   ModelsSettingsState,
   OllamaPullProgress,
+  OnboardingExtractionTestResult,
   ProviderConfigPublic,
   ProviderHealth,
   ProviderType,
@@ -27,6 +29,14 @@ import type {
   RoleTestResult,
   StructuredOutputMode,
 } from '@/types/studio';
+
+function isLikelyThinkingModelUi(model?: string): boolean {
+  const m = (model || '').trim().toLowerCase();
+  if (!m) return false;
+  return /(?:^|[/:-])(qwen3|deepseek[-_]?r1|deepseek[-_]?reasoner|qwq|o1|o3|o4[-_]?mini)(?:$|[/:-])|thinking|reasoner|[-_]r1(?:$|[-:_])/.test(
+    m
+  );
+}
 
 interface ModelsSettingsModalProps {
   open: boolean;
@@ -112,6 +122,8 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
   const [settings, setSettings] = useState<ModelsSettingsState | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { globalSettings, setAnalysisMode } = useStudioStore();
+  const analysisMode = globalSettings.analysisMode ?? 'live';
 
   // Per-provider test results & fetched models
   const [healthByProvider, setHealthByProvider] = useState<
@@ -122,6 +134,9 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
     Partial<Record<ModelRole, RoleTestResult>>
   >({});
   const [testingRole, setTestingRole] = useState<ModelRole | null>(null);
+  const [sampleResult, setSampleResult] =
+    useState<OnboardingExtractionTestResult | null>(null);
+  const [testingSample, setTestingSample] = useState(false);
   const [lanHostInput, setLanHostInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [modelsByProvider, setModelsByProvider] = useState<
@@ -279,8 +294,32 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
     try {
       const res = await modelsBridge.testRole(role);
       setRoleTests((prev) => ({ ...prev, [role]: res }));
+      if (role === 'extraction') {
+        const refreshed = await modelsBridge.getSettings();
+        setSettings(refreshed);
+      }
     } finally {
       setTestingRole(null);
+    }
+  };
+
+  const handleTestExtractionSample = async () => {
+    const ext = settings?.roles.extraction;
+    if (!ext?.providerId || !ext?.model?.trim()) return;
+    setTestingSample(true);
+    try {
+      const res = await modelsBridge.testSampleExtraction(
+        ext.providerId,
+        ext.model.trim()
+      );
+      setSampleResult(res);
+      const refreshed = await modelsBridge.getSettings();
+      setSettings(refreshed);
+      if (res.ok && res.speedVerdict === 'too-slow') {
+        await setAnalysisMode('on-chapter-save');
+      }
+    } finally {
+      setTestingSample(false);
     }
   };
 
@@ -604,6 +643,16 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                           `${current.providerId}::${current.model}`
                         ]
                     );
+                    const hasReasoningWarning =
+                      role === 'extraction' &&
+                      Boolean(current?.providerId && current?.model?.trim()) &&
+                      (Boolean(
+                        settings.reasoningWarnings?.[
+                          `${current.providerId}::${current.model}`
+                        ]
+                      ) ||
+                        (isLikelyThinkingModelUi(current.model) &&
+                          selectedProvider?.type !== 'ollama'));
                     const roleTest = roleTests[role];
                     const optionsOpen = Boolean(expandedRoleOptions[role]);
 
@@ -651,6 +700,11 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                                 This model isn&apos;t enforcing structured output; accuracy may be lower
                               </div>
                             )}
+                            {hasReasoningWarning && (
+                              <div className="text-xs text-warning mt-0.5">
+                                This looks like a reasoning model; it will be slow for extraction
+                              </div>
+                            )}
                             {hasContextWarning && (
                               <div className="text-xs text-warning mt-0.5">
                                 Loaded context ({loadedCtx}) is smaller than role context ({roleCtx})
@@ -679,6 +733,55 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                                         : ''
                                     }`
                                   : `✕ ${roleTest.message}`}
+                              </div>
+                            )}
+                            {role === 'extraction' && sampleResult && (
+                              <div
+                                className={`text-xs mt-1.5 p-2 rounded-control border tabular-nums ${
+                                  !sampleResult.ok
+                                    ? 'border-danger/40 bg-danger/10 text-danger'
+                                    : sampleResult.speedVerdict === 'too-slow'
+                                      ? 'border-warning/40 bg-warning/10 text-text'
+                                      : 'border-border bg-surface text-text'
+                                }`}
+                              >
+                                {sampleResult.ok ? (
+                                  <div className="space-y-0.5">
+                                    <div className="flex flex-wrap items-center gap-2 font-medium">
+                                      <span
+                                        className={
+                                          sampleResult.speedVerdict === 'fast'
+                                            ? 'text-success'
+                                            : sampleResult.speedVerdict === 'background'
+                                              ? 'text-warning'
+                                              : 'text-danger'
+                                        }
+                                      >
+                                        {sampleResult.speedMessage ||
+                                          'Extraction test passed'}
+                                      </span>
+                                      <span className="text-text-muted font-normal">
+                                        {sampleResult.latencyMs}ms
+                                        {typeof sampleResult.tokensPerSec === 'number'
+                                          ? ` · ${sampleResult.tokensPerSec} tok/s`
+                                          : ''}{' '}
+                                        · {sampleResult.facts.length} facts
+                                      </span>
+                                    </div>
+                                    {sampleResult.speedVerdict === 'too-slow' && (
+                                      <div className="text-[11px] text-text-muted">
+                                        Switched analysis timing to &ldquo;Analyze on chapter save&rdquo;. You can change this below.
+                                      </div>
+                                    )}
+                                    {sampleResult.reasoningWarning && (
+                                      <div className="text-[11px] text-warning">
+                                        {sampleResult.reasoningWarning}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span>✕ {sampleResult.error}</span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -782,6 +885,21 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                               {testingRole === role ? 'Testing…' : 'Test'}
                             </button>
 
+                            {role === 'extraction' && (
+                              <button
+                                type="button"
+                                disabled={
+                                  testingSample ||
+                                  !current?.providerId ||
+                                  !current?.model?.trim()
+                                }
+                                onClick={() => void handleTestExtractionSample()}
+                                className="px-2.5 py-1.5 rounded-control border border-border bg-bg text-xs font-medium text-text hover:bg-surface disabled:opacity-50"
+                              >
+                                {testingSample ? 'Benchmarking…' : 'Test extraction'}
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               onClick={() =>
@@ -824,13 +942,17 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                                   <input
                                     type="number"
                                     min={128}
-                                    step={128}
-                                    value={current?.maxOutputTokens ?? 1500}
+                                    step={100}
+                                    value={
+                                      current?.maxOutputTokens ??
+                                      (role === 'askStory' ? 1500 : 800)
+                                    }
                                     onChange={(e) =>
                                       void updateRolePatch(role, {
                                         maxOutputTokens: Math.max(
                                           128,
-                                          Number(e.target.value) || 1500
+                                          Number(e.target.value) ||
+                                            (role === 'askStory' ? 1500 : 800)
                                         ),
                                       })
                                     }
@@ -876,7 +998,61 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                               </>
                             )}
                             <label className="space-y-1">
-                              <span className="text-text-muted block">Timeout (ms)</span>
+                              <span className="text-text-muted block">Cold-start (ms)</span>
+                              <input
+                                type="number"
+                                min={10000}
+                                step={10000}
+                                value={current?.coldStartTimeoutMs ?? 180000}
+                                onChange={(e) =>
+                                  void updateRolePatch(role, {
+                                    coldStartTimeoutMs: Math.max(
+                                      10000,
+                                      Number(e.target.value) || 180000
+                                    ),
+                                  })
+                                }
+                                className="w-full px-2 py-1 rounded-control border border-border bg-bg text-text tabular-nums outline-none"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-text-muted block">Min timeout (ms)</span>
+                              <input
+                                type="number"
+                                min={2000}
+                                step={5000}
+                                value={current?.minTimeoutMs ?? 15000}
+                                onChange={(e) =>
+                                  void updateRolePatch(role, {
+                                    minTimeoutMs: Math.max(
+                                      2000,
+                                      Number(e.target.value) || 15000
+                                    ),
+                                  })
+                                }
+                                className="w-full px-2 py-1 rounded-control border border-border bg-bg text-text tabular-nums outline-none"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-text-muted block">Max timeout (ms)</span>
+                              <input
+                                type="number"
+                                min={5000}
+                                step={10000}
+                                value={current?.maxTimeoutMs ?? 180000}
+                                onChange={(e) =>
+                                  void updateRolePatch(role, {
+                                    maxTimeoutMs: Math.max(
+                                      5000,
+                                      Number(e.target.value) || 180000
+                                    ),
+                                  })
+                                }
+                                className="w-full px-2 py-1 rounded-control border border-border bg-bg text-text tabular-nums outline-none"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-text-muted block">Idle / base (ms)</span>
                               <input
                                 type="number"
                                 min={5000}
@@ -917,6 +1093,31 @@ export const ModelsSettingsModal: React.FC<ModelsSettingsModalProps> = ({
                       </div>
                     );
                   })}
+                </div>
+
+                {/* Analysis Timing Setting */}
+                <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-border">
+                  <div>
+                    <div className="text-xs font-medium text-text">
+                      Analysis timing
+                    </div>
+                    <p className="text-xs text-text-muted">
+                      Choose live paragraph analysis while writing or analyze when saving/leaving a chapter (recommended for slower local models).
+                    </p>
+                  </div>
+                  <select
+                    aria-label="Analysis timing"
+                    value={analysisMode}
+                    onChange={(e) =>
+                      void setAnalysisMode(
+                        e.target.value as 'live' | 'on-chapter-save'
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-control border border-border bg-surface text-xs text-text outline-none"
+                  >
+                    <option value="live">Live while writing</option>
+                    <option value="on-chapter-save">Analyze on chapter save</option>
+                  </select>
                 </div>
               </section>
 

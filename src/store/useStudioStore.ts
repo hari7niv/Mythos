@@ -8,6 +8,7 @@ import { storyTimeBridge } from '@/services/storyTimeBridge';
 import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { writingBridge } from '@/services/writingBridge';
 import type {
+  AnalysisMode,
   AppScreen,
   BinderNode,
   BinderSectionType,
@@ -172,6 +173,7 @@ interface StudioState {
   updateTypography: (patch: Partial<TypographySettings>, scope?: 'global' | 'book') => void;
   setUseBookTypography: (useForBookOnly: boolean) => void;
   updateSpellGrammarSettings: (patch: Partial<SpellGrammarSettings>) => Promise<void>;
+  setAnalysisMode: (mode: AnalysisMode) => Promise<void>;
   setEditorMode: (mode: EditorDisplayMode) => void;
   toggleFocusMode: () => void;
   toggleBinder: () => void;
@@ -955,6 +957,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
           );
         }
       }
+    },
+
+    setAnalysisMode: async (mode) => {
+      const state = get();
+      const nextGlobal: GlobalSettings = {
+        ...state.globalSettings,
+        analysisMode: mode,
+      };
+      set({ globalSettings: nextGlobal });
+      await bookStorageBridge.saveSettings(nextGlobal);
     },
 
     setEditorMode: (mode) => set({ editorMode: mode }),

@@ -11,6 +11,7 @@ import type {
   ProviderHealth,
   RoleAssignment,
   RoleTestResult,
+  WarmupStatus,
 } from '@/types/studio';
 
 function isLocalUrl(url: string): boolean {
@@ -68,9 +69,12 @@ class MemoryModelsService {
         providerId: '',
         model: '',
         contextLength: 8192,
-        maxOutputTokens: 1500,
+        maxOutputTokens: 800,
         temperature: 0.1,
         requestTimeoutMs: 45000,
+        coldStartTimeoutMs: 180000,
+        minTimeoutMs: 15000,
+        maxTimeoutMs: 180000,
         structuredOutputMode: 'auto',
         keepAlive: '30m',
       },
@@ -78,9 +82,12 @@ class MemoryModelsService {
         providerId: '',
         model: '',
         contextLength: 8192,
-        maxOutputTokens: 1500,
+        maxOutputTokens: 800,
         temperature: 0.1,
         requestTimeoutMs: 45000,
+        coldStartTimeoutMs: 180000,
+        minTimeoutMs: 15000,
+        maxTimeoutMs: 180000,
         structuredOutputMode: 'auto',
         keepAlive: '30m',
       },
@@ -91,6 +98,9 @@ class MemoryModelsService {
         maxOutputTokens: 1500,
         temperature: 0.2,
         requestTimeoutMs: 60000,
+        coldStartTimeoutMs: 180000,
+        minTimeoutMs: 15000,
+        maxTimeoutMs: 180000,
         structuredOutputMode: 'auto',
         keepAlive: '30m',
       },
@@ -99,9 +109,13 @@ class MemoryModelsService {
         model: '',
         contextLength: 8192,
         requestTimeoutMs: 30000,
+        coldStartTimeoutMs: 180000,
+        minTimeoutMs: 15000,
+        maxTimeoutMs: 180000,
       },
     },
     structuredOutputWarnings: {},
+    reasoningWarnings: {},
   };
 
   getSettings(): ModelsSettingsState {
@@ -372,6 +386,52 @@ export const modelsBridge = {
   onPullProgress(cb: (progress: OllamaPullProgress) => void): () => void {
     if (window.electronAPI?.models?.onPullProgress) {
       return window.electronAPI.models.onPullProgress(cb);
+    }
+    return () => {};
+  },
+
+  async warmupExtraction(opts?: { force?: boolean }): Promise<WarmupStatus> {
+    if (window.electronAPI?.models?.warmupExtraction) {
+      return window.electronAPI.models.warmupExtraction(opts);
+    }
+    return {
+      status: 'ready',
+      providerId: '',
+      model: '',
+      message: 'Model ready',
+      updatedAt: new Date().toISOString(),
+    };
+  },
+
+  async bypassWarmup(): Promise<WarmupStatus> {
+    if (window.electronAPI?.models?.bypassWarmup) {
+      return window.electronAPI.models.bypassWarmup();
+    }
+    return {
+      status: 'bypassed',
+      providerId: '',
+      model: '',
+      message: 'Continuing without warm-up',
+      updatedAt: new Date().toISOString(),
+    };
+  },
+
+  async getWarmupStatus(): Promise<WarmupStatus> {
+    if (window.electronAPI?.models?.getWarmupStatus) {
+      return window.electronAPI.models.getWarmupStatus();
+    }
+    return {
+      status: 'idle',
+      providerId: '',
+      model: '',
+      message: 'No model configured',
+      updatedAt: new Date().toISOString(),
+    };
+  },
+
+  onWarmupStatus(cb: (status: WarmupStatus) => void): () => void {
+    if (window.electronAPI?.models?.onWarmupStatus) {
+      return window.electronAPI.models.onWarmupStatus(cb);
     }
     return () => {};
   },

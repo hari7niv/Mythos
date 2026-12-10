@@ -15,6 +15,12 @@ import { AnthropicProvider } from './anthropic';
 import { OllamaProvider } from './ollama';
 import { OpenAICompatibleProvider } from './openaiCompatible';
 import {
+  DEFAULT_COLD_START_TIMEOUT_MS,
+  DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
+  DEFAULT_MAX_TIMEOUT_MS,
+  DEFAULT_MIN_TIMEOUT_MS,
+} from './timeouts';
+import {
   isLocalhostUrl,
   isTrustedLanHostUrl,
   normalizeTrustedHostEntry,
@@ -38,6 +44,7 @@ export interface StoredModelsConfig {
   providers: StoredProviderConfig[];
   roles: Record<ModelRole, RoleAssignment>;
   structuredOutputWarnings?: Record<string, boolean>;
+  reasoningWarnings?: Record<string, boolean>;
 }
 
 const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
@@ -51,9 +58,12 @@ const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
       providerId: '',
       model: '',
       contextLength: 8192,
-      maxOutputTokens: 1500,
+      maxOutputTokens: DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
       temperature: 0.1,
       requestTimeoutMs: 45000,
+      coldStartTimeoutMs: DEFAULT_COLD_START_TIMEOUT_MS,
+      minTimeoutMs: DEFAULT_MIN_TIMEOUT_MS,
+      maxTimeoutMs: DEFAULT_MAX_TIMEOUT_MS,
       structuredOutputMode: 'auto',
       keepAlive: '30m',
     },
@@ -61,9 +71,12 @@ const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
       providerId: '',
       model: '',
       contextLength: 8192,
-      maxOutputTokens: 1500,
+      maxOutputTokens: DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS,
       temperature: 0.1,
       requestTimeoutMs: 45000,
+      coldStartTimeoutMs: DEFAULT_COLD_START_TIMEOUT_MS,
+      minTimeoutMs: DEFAULT_MIN_TIMEOUT_MS,
+      maxTimeoutMs: DEFAULT_MAX_TIMEOUT_MS,
       structuredOutputMode: 'auto',
       keepAlive: '30m',
     },
@@ -74,6 +87,9 @@ const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
       maxOutputTokens: 1500,
       temperature: 0.2,
       requestTimeoutMs: 60000,
+      coldStartTimeoutMs: DEFAULT_COLD_START_TIMEOUT_MS,
+      minTimeoutMs: DEFAULT_MIN_TIMEOUT_MS,
+      maxTimeoutMs: DEFAULT_MAX_TIMEOUT_MS,
       structuredOutputMode: 'auto',
       keepAlive: '30m',
     },
@@ -82,9 +98,13 @@ const DEFAULT_MODELS_CONFIG: StoredModelsConfig = {
       model: '',
       contextLength: 8192,
       requestTimeoutMs: 30000,
+      coldStartTimeoutMs: DEFAULT_COLD_START_TIMEOUT_MS,
+      minTimeoutMs: DEFAULT_MIN_TIMEOUT_MS,
+      maxTimeoutMs: DEFAULT_MAX_TIMEOUT_MS,
     },
   },
   structuredOutputWarnings: {},
+  reasoningWarnings: {},
 };
 
 function normalizeRoleAssignment(
@@ -96,12 +116,19 @@ function normalizeRoleAssignment(
     providerId: raw?.providerId ?? def.providerId,
     model: raw?.model ?? def.model,
     contextLength: raw?.contextLength ?? def.contextLength ?? 8192,
-    maxOutputTokens: raw?.maxOutputTokens ?? def.maxOutputTokens ?? 1500,
+    maxOutputTokens:
+      raw?.maxOutputTokens ??
+      def.maxOutputTokens ??
+      (role === 'askStory' ? 1500 : DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS),
     temperature: raw?.temperature ?? def.temperature ?? (role === 'askStory' ? 0.2 : 0.1),
     requestTimeoutMs:
       raw?.requestTimeoutMs ??
       def.requestTimeoutMs ??
       (role === 'askStory' ? 60000 : 45000),
+    coldStartTimeoutMs:
+      raw?.coldStartTimeoutMs ?? def.coldStartTimeoutMs ?? DEFAULT_COLD_START_TIMEOUT_MS,
+    minTimeoutMs: raw?.minTimeoutMs ?? def.minTimeoutMs ?? DEFAULT_MIN_TIMEOUT_MS,
+    maxTimeoutMs: raw?.maxTimeoutMs ?? def.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS,
     structuredOutputMode: raw?.structuredOutputMode ?? def.structuredOutputMode ?? 'auto',
     keepAlive: raw?.keepAlive ?? def.keepAlive ?? '30m',
   };
@@ -115,6 +142,8 @@ export function createProviderInstance(
     trustedLanHosts?: string[];
     promptOnlyModels?: Iterable<string>;
     onStructuredOutputFallback?: (providerId: string, model: string) => void;
+    onReasoningDetected?: (providerId: string, model: string) => void;
+    onTokensPerSec?: (providerId: string, model: string, tokensPerSec: number) => void;
   }
 ): LLMProvider {
   if (config.type === 'ollama') {
@@ -124,6 +153,8 @@ export function createProviderInstance(
       baseUrl: config.baseUrl,
       localOnly,
       trustedLanHosts: options?.trustedLanHosts,
+      onReasoningDetected: options?.onReasoningDetected,
+      onTokensPerSec: options?.onTokensPerSec,
     });
   }
   if (config.type === 'anthropic') {
@@ -145,6 +176,8 @@ export function createProviderInstance(
     trustedLanHosts: options?.trustedLanHosts,
     promptOnlyModels: options?.promptOnlyModels,
     onStructuredOutputFallback: options?.onStructuredOutputFallback,
+    onReasoningDetected: options?.onReasoningDetected,
+    onTokensPerSec: options?.onTokensPerSec,
   });
 }
 
@@ -179,6 +212,7 @@ export class ModelsConfigStore {
           embeddings: normalizeRoleAssignment('embeddings', parsed.roles?.embeddings),
         },
         structuredOutputWarnings: parsed.structuredOutputWarnings || {},
+        reasoningWarnings: parsed.reasoningWarnings || {},
       };
     } catch {
       return JSON.parse(JSON.stringify(DEFAULT_MODELS_CONFIG)) as StoredModelsConfig;
@@ -218,6 +252,8 @@ export class ModelsConfigStore {
       providers,
       roles: config.roles,
       structuredOutputWarnings: config.structuredOutputWarnings || {},
+      reasoningWarnings: config.reasoningWarnings || {},
+      measuredTokensPerSec: config.measuredTokensPerSec,
     };
   }
 
@@ -338,7 +374,23 @@ export class ModelsConfigStore {
   recordMeasuredTokensPerSec(tokPerSec: number): void {
     if (!Number.isFinite(tokPerSec) || tokPerSec <= 0) return;
     const current = this.readConfig();
-    current.measuredTokensPerSec = Number(tokPerSec.toFixed(1));
+    const prev = current.measuredTokensPerSec;
+    const smoothed =
+      typeof prev === 'number' && prev > 0
+        ? prev * 0.6 + tokPerSec * 0.4
+        : tokPerSec;
+    current.measuredTokensPerSec = Number(smoothed.toFixed(1));
+    this.writeConfig(current);
+  }
+
+  recordReasoningDetected(providerId: string, model: string): void {
+    if (!providerId || !model) return;
+    const current = this.readConfig();
+    const warnings = { ...(current.reasoningWarnings || {}) };
+    const key = `${providerId}::${model}`;
+    if (warnings[key]) return;
+    warnings[key] = true;
+    current.reasoningWarnings = warnings;
     this.writeConfig(current);
   }
 
