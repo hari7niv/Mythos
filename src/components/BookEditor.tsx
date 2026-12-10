@@ -32,6 +32,7 @@ import { defaultStoryTime, storyTimeBridge } from '@/services/storyTimeBridge';
 import { writingBridge } from '@/services/writingBridge';
 import { useStudioStore } from '@/store/useStudioStore';
 import type {
+  BookScanProgress,
   CanonConflict,
   EditorWidthPreset,
   EntityRecord,
@@ -51,6 +52,7 @@ interface BookEditorProps {
   modelsConfigured?: boolean;
   onOpenModels?: () => void;
   onOpenWritingSettings?: () => void;
+  onOpenScanBook?: () => void;
 }
 
 interface IssueSnapshot {
@@ -212,6 +214,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   modelsConfigured = true,
   onOpenModels,
   onOpenWritingSettings,
+  onOpenScanBook,
 }) => {
   const {
     currentBookId,
@@ -251,6 +254,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
 
   const [activityOpen, setActivityOpen] = useState(false);
   const [jobSnapshot, setJobSnapshot] = useState<JobQueueSnapshot | null>(null);
+  const [scanProgress, setScanProgress] = useState<BookScanProgress | null>(null);
   const [suggestedEntities, setSuggestedEntities] = useState<SuggestedEntity[]>([]);
   const [mergeTargetBySug, setMergeTargetBySug] = useState<Record<string, string>>({});
   const [suggestedTrayOpen, setSuggestedTrayOpen] = useState(true);
@@ -485,9 +489,15 @@ export const BookEditor: React.FC<BookEditorProps> = ({
   useEffect(() => {
     if (!currentBookId) return;
     jobsBridge.getStatus(currentBookId).then(setJobSnapshot).catch(() => {});
+    jobsBridge.getBookScanProgress(currentBookId).then(setScanProgress).catch(() => {});
     const unsubJobs = jobsBridge.onStatusChanged((snap) => {
       if (snap.bookId === currentBookId) {
         setJobSnapshot(snap);
+      }
+    });
+    const unsubScan = jobsBridge.onScanProgress((ev) => {
+      if (ev.bookId === currentBookId) {
+        setScanProgress(ev);
       }
     });
     const unsubTime = storyTimeBridge.onTimeSuggestion((suggestion) => {
@@ -526,6 +536,7 @@ export const BookEditor: React.FC<BookEditorProps> = ({
     });
     return () => {
       unsubJobs();
+      unsubScan();
       unsubTime();
       unsubSuggested();
       unsubIssues();
@@ -1655,6 +1666,27 @@ export const BookEditor: React.FC<BookEditorProps> = ({
             </button>
           </div>
           <div className="flex items-center gap-4">
+            {onOpenScanBook &&
+              scanProgress &&
+              (scanProgress.state === 'scanning' ||
+                scanProgress.state === 'entity-review' ||
+                scanProgress.state === 'checking-continuity') && (
+                <button
+                  type="button"
+                  onClick={onOpenScanBook}
+                  className={`transition-colors duration-ui hover:underline ${
+                    scanProgress.state === 'entity-review'
+                      ? 'text-accent font-medium'
+                      : 'text-text-muted hover:text-text'
+                  }`}
+                >
+                  {scanProgress.state === 'entity-review'
+                    ? `Review ${scanProgress.unreviewedEntityCount} entities`
+                    : scanProgress.state === 'checking-continuity'
+                      ? 'Checking continuity…'
+                      : `Book scan ${scanProgress.percent}%`}
+                </button>
+              )}
             <button
               type="button"
               onClick={() => setActivityOpen((o) => !o)}

@@ -1,6 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.LocalOnlyBlockedError = void 0;
+exports.NetworkBlockedError = exports.LocalOnlyBlockedError = void 0;
+exports.setGlobalNetworkBlocked = setGlobalNetworkBlocked;
+exports.isGlobalNetworkBlocked = isGlobalNetworkBlocked;
 exports.isLocalhostUrl = isLocalhostUrl;
 exports.normalizeTrustedHostEntry = normalizeTrustedHostEntry;
 exports.isTrustedLanHostUrl = isTrustedLanHostUrl;
@@ -15,6 +17,20 @@ class LocalOnlyBlockedError extends Error {
     }
 }
 exports.LocalOnlyBlockedError = LocalOnlyBlockedError;
+class NetworkBlockedError extends Error {
+    constructor() {
+        super('All network requests are disabled ("Block all network" is enabled in Privacy settings).');
+        this.name = 'NetworkBlockedError';
+    }
+}
+exports.NetworkBlockedError = NetworkBlockedError;
+let globalNetworkBlocked = false;
+function setGlobalNetworkBlocked(blocked) {
+    globalNetworkBlocked = Boolean(blocked);
+}
+function isGlobalNetworkBlocked() {
+    return globalNetworkBlocked;
+}
 function isLocalhostUrl(rawUrl) {
     try {
         const parsed = new URL(rawUrl);
@@ -60,6 +76,9 @@ function getHostFromUrl(rawUrl) {
     }
 }
 function assertEndpointAllowed(baseUrl, localOnly, trustedLanHosts = []) {
+    if (globalNetworkBlocked) {
+        throw new NetworkBlockedError();
+    }
     if (localOnly &&
         !isLocalhostUrl(baseUrl) &&
         !isTrustedLanHostUrl(baseUrl, trustedLanHosts)) {

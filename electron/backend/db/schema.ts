@@ -1,4 +1,5 @@
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
+import fs from 'fs';
 
 export interface Migration {
   id: number;
@@ -343,6 +344,25 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    id: 7,
+    name: '007_inbox_precision_and_series',
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE books_meta ADD COLUMN series_id TEXT;
+        ALTER TABLE books_meta ADD COLUMN series_order INTEGER NOT NULL DEFAULT 1;
+
+        CREATE TABLE IF NOT EXISTS precision_feedback (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          accepted_count INTEGER NOT NULL DEFAULT 0,
+          ignored_count INTEGER NOT NULL DEFAULT 0,
+          intentional_count INTEGER NOT NULL DEFAULT 0,
+          tuned_threshold REAL NOT NULL DEFAULT 0.8,
+          updated_at TEXT NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: Database.Database): number[] {
@@ -381,4 +401,110 @@ export function runMigrations(db: Database.Database): number[] {
   }
 
   return newlyApplied;
+}
+
+export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;
+
+export interface RawIntegrityResult {
+  ok: boolean;
+  quickCheckResult: string;
+  schemaVersion: number;
+  expectedVersion: number;
+  error?: string;
+}
+
+export function checkBookIntegrityOnDisk(filePath: string): RawIntegrityResult {
+  if (!fs.existsSync(filePath)) {
+    return {
+      ok: false,
+      quickCheckResult: 'missing',
+      schemaVersion: 0,
+      expectedVersion: LATEST_SCHEMA_VERSION,
+      error: 'Book database file does not exist.',
+    };
+  }
+
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(filePath, { fileMustExist: true });
+    const qcRows = db.pragma('quick_check(10)') as Array<{
+      quick_check?: string;
+    }>;
+    const qcText =
+      qcRows.map((r) => r.quick_check).filter(Boolean).join('; ') || 'unknown';
+    const quickOk =
+      qcRows.length > 0 &&
+      qcRows.every((r) => (r.quick_check || '').toLowerCase() === 'ok');
+
+    if (!quickOk) {
+      return {
+        ok: false,
+        quickCheckResult: qcText,
+        schemaVersion: 0,
+        expectedVersion: LATEST_SCHEMA_VERSION,
+        error: `SQLite quick_check failed: ${qcText}`,
+      };
+    }
+
+    const migrationsTable = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migrations'"
+      )
+      .get() as { name: string } | undefined;
+
+    let schemaVersion = 0;
+    if (migrationsTable) {
+      const verRow = db
+        .prepare('SELECT COALESCE(MAX(id), 0) AS ver FROM migrations')
+        .get() as { ver: number };
+      schemaVersion = verRow?.ver ?? 0;
+
+      if (schemaVersion > LATEST_SCHEMA_VERSION) {
+        return {
+          ok: false,
+          quickCheckResult: 'ok',
+          schemaVersion,
+          expectedVersion: LATEST_SCHEMA_VERSION,
+          error: `Book schema version v${schemaVersion} is newer than supported v${LATEST_SCHEMA_VERSION}. Please update Mythos.`,
+        };
+      }
+    }
+
+    // If book has been migrated, ensure core tables exist
+    const coreTables = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('books_meta','scenes','paragraphs')"
+      )
+      .all() as Array<{ name: string }>;
+    if (schemaVersion > 0 && coreTables.length < 3) {
+      return {
+        ok: false,
+        quickCheckResult: 'missing-tables',
+        schemaVersion,
+        expectedVersion: LATEST_SCHEMA_VERSION,
+        error: 'Book database is missing required core manuscript tables.',
+      };
+    }
+
+    return {
+      ok: true,
+      quickCheckResult: 'ok',
+      schemaVersion,
+      expectedVersion: LATEST_SCHEMA_VERSION,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      quickCheckResult: 'corrupt',
+      schemaVersion: 0,
+      expectedVersion: LATEST_SCHEMA_VERSION,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error on corrupt DB
+    }
+  }
 }

@@ -5,6 +5,7 @@ import type {
   ModelsSettingsState,
   OllamaPullProgress,
   OnboardingExtractionTestResult,
+  PrivacyStatusReport,
   ProviderConfigInput,
   ProviderConfigPublic,
   ProviderHealth,
@@ -57,6 +58,7 @@ function maskKey(key: string): string {
 class MemoryModelsService {
   private state: ModelsSettingsState = {
     localOnly: true,
+    blockAllNetwork: false,
     trustedLanHosts: [],
     onboardingCompleted: false,
     keychainAvailable: true,
@@ -149,6 +151,34 @@ class MemoryModelsService {
     return this.getSettings();
   }
 
+  setBlockAllNetwork(blockAllNetwork: boolean): ModelsSettingsState {
+    this.state.blockAllNetwork = Boolean(blockAllNetwork);
+    return this.getSettings();
+  }
+
+  getPrivacyReport(): PrivacyStatusReport {
+    if (this.state.blockAllNetwork) {
+      return {
+        blockAllNetwork: true,
+        localOnly: this.state.localOnly,
+        hasCloudProviderAssigned: false,
+        allowedHosts: [],
+        statement:
+          'All network traffic is blocked. Only offline continuity rules, spellcheck, and your local SQLite book files run.',
+        telemetryEnabled: false,
+      };
+    }
+    return {
+      blockAllNetwork: false,
+      localOnly: this.state.localOnly,
+      hasCloudProviderAssigned: false,
+      allowedHosts: [],
+      statement:
+        'Your writing never leaves your machine unless you assign a cloud provider for a model role. Zero telemetry leaves Mythos.',
+      telemetryEnabled: false,
+    };
+  }
+
   setTrustedLanHosts(hosts: string[]): ModelsSettingsState {
     this.state.trustedLanHosts = Array.from(
       new Set(hosts.map((h) => normalizeTrustedLanHost(h)).filter(Boolean))
@@ -229,6 +259,22 @@ export const modelsBridge = {
       return window.electronAPI.models.setLocalOnly(localOnly);
     }
     return memoryModels.setLocalOnly(localOnly);
+  },
+
+  async setBlockAllNetwork(
+    blockAllNetwork: boolean
+  ): Promise<ModelsSettingsState> {
+    if (window.electronAPI?.models?.setBlockAllNetwork) {
+      return window.electronAPI.models.setBlockAllNetwork(blockAllNetwork);
+    }
+    return memoryModels.setBlockAllNetwork(blockAllNetwork);
+  },
+
+  async getPrivacyReport(): Promise<PrivacyStatusReport> {
+    if (window.electronAPI?.models?.getPrivacyReport) {
+      return window.electronAPI.models.getPrivacyReport();
+    }
+    return memoryModels.getPrivacyReport();
   },
 
   async setTrustedLanHosts(hosts: string[]): Promise<ModelsSettingsState> {

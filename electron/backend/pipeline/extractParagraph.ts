@@ -5,6 +5,7 @@ import type {
   AttributeRegistryConfig,
   EntityCategory,
   RoleAssignment,
+  ScanMode,
   StructuredOutputMode,
 } from '../../../src/types/studio';
 import { autoCloseVanishedIssuesForParagraph } from '../db/issues';
@@ -139,6 +140,11 @@ const EXTRACTION_SYSTEM_PROMPT = [
   '5. Every evidence field MUST be an exact verbatim substring of the TARGET PARAGRAPH.',
 ].join('\n');
 
+const QUICK_EXTRACTION_SYSTEM_PROMPT = [
+  EXTRACTION_SYSTEM_PROMPT,
+  '6. QUICK SCAN MODE: focus strictly on characters/locations mentioned and trait/status/location facts (return empty arrays [] for events and relationships).',
+].join('\n');
+
 export async function extractAndPersistParagraph(params: {
   db: Database.Database;
   provider: LLMProvider;
@@ -149,11 +155,16 @@ export async function extractAndPersistParagraph(params: {
   textHash: string;
   registry?: AttributeRegistryConfig;
   roleConfig?: Partial<RoleAssignment>;
+  mode?: ScanMode;
   signal?: AbortSignal;
   logger?: (msg: string) => void;
 }): Promise<ExtractionRunResult> {
   const { db, provider, model, sceneId, paragraphId, paragraphIdx, textHash, roleConfig } =
     params;
+  const isQuickMode = params.mode === 'quick';
+  const systemPrompt = isQuickMode
+    ? QUICK_EXTRACTION_SYSTEM_PROMPT
+    : EXTRACTION_SYSTEM_PROMPT;
   const registry = params.registry || DEFAULT_ATTRIBUTE_REGISTRY;
 
   const pRow = db
@@ -200,7 +211,7 @@ export async function extractAndPersistParagraph(params: {
     rawOutput = await provider.generateJSON(
       ExtractionOutputSchema,
       [
-        { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user', content: contextPack.promptText },
       ],
       {
@@ -234,7 +245,7 @@ export async function extractAndPersistParagraph(params: {
       rawOutput = await provider.generateJSON(
         ExtractionOutputSchema,
         [
-          { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+          { role: 'system', content: systemPrompt },
           { role: 'user', content: contextPack.promptText },
         ],
         {
@@ -645,33 +656,35 @@ export async function extractAndPersistParagraph(params: {
       'INSERT OR IGNORE INTO event_participants (event_id, entity_id, role) VALUES (?, ?, ?)'
     );
 
-    rawOutput.events.forEach((ev, idx) => {
-      const eventId = `ev_${crypto.randomUUID().slice(0, 10)}`;
-      const locId = ev.location ? resolveEntity(ev.location, 'location') : sceneRow?.location_entity_id ?? null;
+    if (!isQuickMode) {
+      rawOutput.events.forEach((ev, idx) => {
+        const eventId = `ev_${crypto.randomUUID().slice(0, 10)}`;
+        const locId = ev.location ? resolveEntity(ev.location, 'location') : sceneRow?.location_entity_id ?? null;
 
-      insertEvent.run({
-        id: eventId,
-        scene_id: sceneId,
-        paragraph_id: paragraphId,
-        title: normalizeWhitespace(ev.title),
-        summary: normalizeWhitespace(ev.summary),
-        story_time: storyTime + idx * 1e-4,
-        location_id: locId,
-        chapter_number: chapterNumber,
-        order_index: paragraphIdx * 10 + idx,
-        paragraph_idx: paragraphIdx,
-      });
+        insertEvent.run({
+          id: eventId,
+          scene_id: sceneId,
+          paragraph_id: paragraphId,
+          title: normalizeWhitespace(ev.title),
+          summary: normalizeWhitespace(ev.summary),
+          story_time: storyTime + idx * 1e-4,
+          location_id: locId,
+          chapter_number: chapterNumber,
+          order_index: paragraphIdx * 10 + idx,
+          paragraph_idx: paragraphIdx,
+        });
 
-      for (const participant of ev.participants) {
-        const pid = resolveEntity(participant, 'character');
-        if (pid) {
-          insertEventParticipant.run(eventId, pid, 'participant');
-          changedEntityIdsSet.add(pid);
+        for (const participant of ev.participants) {
+          const pid = resolveEntity(participant, 'character');
+          if (pid) {
+            insertEventParticipant.run(eventId, pid, 'participant');
+            changedEntityIdsSet.add(pid);
+          }
         }
-      }
-      changedEventIds.push(eventId);
-      eventsWritten += 1;
-    });
+        changedEventIds.push(eventId);
+        eventsWritten += 1;
+      });
+    }
 
     const insertRel = db.prepare(`
       INSERT INTO relationships (
@@ -683,28 +696,30 @@ export async function extractAndPersistParagraph(params: {
       )
     `);
 
-    for (const rel of groundedRelationships) {
-      const aId = resolveEntity(rel.a, 'character');
-      const bId = resolveEntity(rel.b, 'character');
-      if (!aId || !bId || aId === bId) continue;
+    if (!isQuickMode) {
+      for (const rel of groundedRelationships) {
+        const aId = resolveEntity(rel.a, 'character');
+        const bId = resolveEntity(rel.b, 'character');
+        if (!aId || !bId || aId === bId) continue;
 
-      const relId = `rel_${crypto.randomUUID().slice(0, 10)}`;
-      const cleanType = normalizeWhitespace(rel.type);
-      insertRel.run({
-        id: relId,
-        a_id: aId,
-        b_id: bId,
-        type: cleanType,
-        directed: rel.directed ? 1 : 0,
-        from_story_time: storyTime,
-        paragraph_id: paragraphId,
-        evidence: normalizeWhitespace(rel.evidence),
-        label: cleanType,
-      });
-      changedEntityIdsSet.add(aId);
-      changedEntityIdsSet.add(bId);
-      changedRelationshipIds.push(relId);
-      relationshipsWritten += 1;
+        const relId = `rel_${crypto.randomUUID().slice(0, 10)}`;
+        const cleanType = normalizeWhitespace(rel.type);
+        insertRel.run({
+          id: relId,
+          a_id: aId,
+          b_id: bId,
+          type: cleanType,
+          directed: rel.directed ? 1 : 0,
+          from_story_time: storyTime,
+          paragraph_id: paragraphId,
+          evidence: normalizeWhitespace(rel.evidence),
+          label: cleanType,
+        });
+        changedEntityIdsSet.add(aId);
+        changedEntityIdsSet.add(bId);
+        changedRelationshipIds.push(relId);
+        relationshipsWritten += 1;
+      }
     }
 
     db.prepare(

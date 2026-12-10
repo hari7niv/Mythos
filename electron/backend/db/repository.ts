@@ -6,26 +6,37 @@ import { SAMPLE_PROJECT } from '../../../src/data/sampleManuscript';
 import type {
   AttributeRegistryConfig,
   BinderNode,
+  BookBackupInfo,
+  BookIntegrityReport,
   BookMeta,
+  BookPrecisionFeedback,
   BookRecord,
+  BookScanEstimate,
+  BulkEntityReviewInput,
   CanonConflict,
   CausalLink,
+  CommitImportInput,
+  ConflictResolutionAction,
   ConflictSeverity,
   CoverVariant,
   CreateBookInput,
   DerivedRelationshipGraph,
   EntityDossier,
   EntityRecord,
+  EntityReviewBundle,
   EntityStateSnapshot,
   ExportBookResult,
   ExportFormat,
   GlobalSettings,
+  ImportProgressEvent,
   LibraryIndex,
   LoreQAEntry,
   ProjectPayload,
   RelationshipEdge,
   SceneItem,
   SceneTimeMode,
+  SeriesRecord,
+  SeriesSharedCanon,
   StoryTimeAnchor,
   StoryTimeOrderItem,
   SuggestedEntity,
@@ -44,14 +55,23 @@ import {
   upsertFact as upsertFactInDb,
   type UpsertFactResult,
 } from '../facts';
-import { openBookDatabase } from './connection';
 import {
+  groupBookScenesByChapter,
+  serializeBookToDocxBuffer,
+} from '../importExport/exportManuscript';
+import { openBookDatabase } from './connection';
+import { checkBookIntegrityOnDisk, LATEST_SCHEMA_VERSION, runMigrations } from './schema';
+import {
+  bulkResolveSuggestedEntitiesInDb,
   confirmSuggestedEntityInDb,
+  getEntityReviewBundleFromDb,
   getSuggestedEntitiesFromDb,
   ignoreSuggestedEntityInDb,
   mergeSuggestedEntityInDb,
 } from './entities';
-import { getIssuesFromDb, resolveIssueInDb } from './issues';
+import { getIssuesFromDb, getPrecisionFeedbackFromDb, resolveIssueInDb } from './issues';
+import { SeriesStore } from './series';
+import { getSeriesSharedCanonData } from '../pipeline/seriesContinuity';
 import {
   hashParagraphText,
   syncSceneParagraphs,
@@ -167,21 +187,28 @@ export function serializeBookToMarkdown(book: BookRecord): string {
     '',
   ];
 
-  const orderedScenes = Object.values(book.scenes).sort(
-    (a, b) => a.sequenceIndex - b.sequenceIndex
-  );
+  const groups = groupBookScenesByChapter(book);
+  for (const group of groups) {
+    const headingText =
+      group.chapterNumber > 0 &&
+      !/^chapter\s+/i.test(group.title) &&
+      group.chapterNumber <= book.totalChapters
+        ? `Chapter ${group.chapterNumber}: ${group.title}`
+        : group.title;
+    lines.push(`## ${headingText}`);
 
-  for (const scene of orderedScenes) {
-    if (scene.chapterNumber > 0 && scene.chapterNumber <= book.totalChapters) {
-      lines.push(`## Chapter ${scene.chapterNumber}: ${scene.title}`);
-    } else {
-      lines.push(`## ${scene.title}`);
-    }
-    if (scene.dateline) lines.push(`*${scene.dateline}*`);
-    if (scene.epigraph) lines.push(`> ${scene.epigraph}`);
-    lines.push('');
-    lines.push(htmlToPlainMarkdown(scene.contentHtml));
-    lines.push('');
+    group.scenes.forEach((scene, sIdx) => {
+      if (sIdx > 0) {
+        lines.push('');
+        lines.push('* * *');
+        lines.push('');
+      }
+      if (scene.dateline) lines.push(`*${scene.dateline}*`);
+      if (scene.epigraph) lines.push(`> ${scene.epigraph}`);
+      lines.push('');
+      lines.push(htmlToPlainMarkdown(scene.contentHtml));
+      lines.push('');
+    });
   }
 
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
@@ -298,14 +325,24 @@ export class SqliteBookRepository {
   private readonly metaPath: string;
   private readonly settingsPath: string;
   private readonly registryStore: AttributeRegistryStore;
+  private readonly seriesStore: SeriesStore;
+  private readonly autoBackupIntervalMs: number;
+  private readonly lastBackupAtByBook = new Map<string, number>();
+  private readonly backupLocks = new Map<string, Promise<BookBackupInfo | null>>();
+  private backupSeq = 0;
 
-  constructor(userDataPath: string) {
+  constructor(
+    userDataPath: string,
+    options?: { autoBackupIntervalMs?: number }
+  ) {
     this.userDataPath = userDataPath;
     this.booksDir = path.join(userDataPath, 'books');
     this.backupsDir = path.join(this.booksDir, 'backups');
     this.metaPath = path.join(userDataPath, 'mythos-library.json');
     this.settingsPath = path.join(userDataPath, 'mythos-settings.json');
     this.registryStore = new AttributeRegistryStore(userDataPath);
+    this.seriesStore = new SeriesStore(userDataPath);
+    this.autoBackupIntervalMs = options?.autoBackupIntervalMs ?? 5 * 60 * 1000;
   }
 
   bookFilePath(bookId: string): string {
@@ -905,13 +942,22 @@ export class SqliteBookRepository {
       : null;
   }
 
-  private async writeBackup(db: Database.Database, bookId: string): Promise<void> {
+  private async writeBackup(
+    db: Database.Database,
+    bookId: string
+  ): Promise<BookBackupInfo> {
     const safeId = bookId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const dir = path.join(this.backupsDir, safeId);
     fs.mkdirSync(dir, { recursive: true });
+    this.backupSeq += 1;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFile = path.join(dir, `${stamp}.mythos`);
+    const suffix = String(this.backupSeq).padStart(3, '0');
+    const filename = `${stamp}-${suffix}.mythos`;
+    const backupFile = path.join(dir, filename);
     await db.backup(backupFile);
+
+    const stat = fs.statSync(backupFile);
+    this.lastBackupAtByBook.set(bookId, Date.now());
 
     const files = fs
       .readdirSync(dir)
@@ -926,6 +972,128 @@ export class SqliteBookRepository {
         }
       }
     }
+
+    return {
+      id: filename,
+      filename,
+      createdAt: stat.mtime.toISOString(),
+      sizeBytes: stat.size,
+      integrityOk: true,
+    };
+  }
+
+  checkBookIntegrity(bookId: string): BookIntegrityReport {
+    const filePath = this.bookFilePath(bookId);
+    const raw = checkBookIntegrityOnDisk(filePath);
+    return {
+      ok: raw.ok,
+      bookId,
+      quickCheckResult: raw.quickCheckResult,
+      schemaVersion: raw.schemaVersion,
+      expectedVersion: raw.expectedVersion,
+      error: raw.error,
+      backups: this.listBackups(bookId),
+    };
+  }
+
+  listBackups(bookId: string): BookBackupInfo[] {
+    const safeId = bookId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = path.join(this.backupsDir, safeId);
+    if (!fs.existsSync(dir)) return [];
+
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.mythos'))
+      .sort()
+      .reverse();
+
+    return files.map((filename) => {
+      const fullPath = path.join(dir, filename);
+      const stat = fs.statSync(fullPath);
+      const check = checkBookIntegrityOnDisk(fullPath);
+      return {
+        id: filename,
+        filename,
+        createdAt: stat.mtime.toISOString(),
+        sizeBytes: stat.size,
+        integrityOk: check.ok,
+      };
+    });
+  }
+
+  async createBackup(bookId: string): Promise<BookBackupInfo | null> {
+    const existingLock = this.backupLocks.get(bookId);
+    if (existingLock) return existingLock;
+
+    const run = (async (): Promise<BookBackupInfo | null> => {
+      const filePath = this.bookFilePath(bookId);
+      if (!fs.existsSync(filePath)) return null;
+      const integrity = checkBookIntegrityOnDisk(filePath);
+      if (!integrity.ok) return null;
+
+      const db = openBookDatabase(filePath);
+      try {
+        return await this.writeBackup(db, bookId);
+      } finally {
+        db.close();
+      }
+    })().finally(() => {
+      this.backupLocks.delete(bookId);
+    });
+
+    this.backupLocks.set(bookId, run);
+    return run;
+  }
+
+  async flushPendingBackups(): Promise<void> {
+    const pending = Array.from(this.backupLocks.values());
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  }
+
+  async restoreBackup(
+    bookId: string,
+    filename: string
+  ): Promise<BookRecord | null> {
+    const safeId = bookId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeFilename = path.basename(filename);
+    if (!safeFilename.endsWith('.mythos') || safeFilename !== filename) {
+      throw new Error('Invalid backup filename.');
+    }
+    const backupPath = path.join(this.backupsDir, safeId, safeFilename);
+    if (!fs.existsSync(backupPath)) {
+      throw new Error('Selected backup file was not found.');
+    }
+
+    const check = checkBookIntegrityOnDisk(backupPath);
+    if (!check.ok) {
+      throw new Error(
+        check.error || 'Selected backup failed SQLite integrity verification.'
+      );
+    }
+
+    await this.flushPendingBackups();
+
+    const targetPath = this.bookFilePath(bookId);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${targetPath}${suffix}`);
+      } catch {
+        // Ignore if absent
+      }
+    }
+
+    const tmpPath = `${targetPath}.restore-${process.pid}-${Date.now()}`;
+    fs.copyFileSync(backupPath, tmpPath);
+    fs.renameSync(tmpPath, targetPath);
+
+    const record = this.openBook(bookId);
+    if (record) {
+      this.lastBackupAtByBook.set(bookId, Date.now());
+    }
+    return record;
   }
 
   /**
@@ -1143,6 +1311,7 @@ export class SqliteBookRepository {
           const chCount = db
             .prepare('SELECT COUNT(*) AS cnt FROM chapters')
             .get() as { cnt: number };
+          const seriesMatch = this.seriesStore.getSeriesForBook(bookMeta.id);
 
           books.push({
             id: bookMeta.id,
@@ -1154,6 +1323,9 @@ export class SqliteBookRepository {
             chapterCount: chCount.cnt || bookMeta.total_chapters || 1,
             updatedAt: bookMeta.updated_at,
             createdAt: bookMeta.created_at,
+            seriesId: seriesMatch?.series.id ?? bookMeta.series_id ?? null,
+            seriesOrder: seriesMatch?.order ?? bookMeta.series_order ?? null,
+            seriesName: seriesMatch?.series.name ?? null,
           });
         } finally {
           db.close();
@@ -1167,6 +1339,7 @@ export class SqliteBookRepository {
     return {
       books,
       lastOpenedBookId: meta.lastOpenedBookId,
+      series: this.seriesStore.listSeries(),
     };
   }
 
@@ -1187,6 +1360,20 @@ export class SqliteBookRepository {
     const filePath = this.bookFilePath(bookId);
     if (!fs.existsSync(filePath)) return null;
 
+    const integrity = checkBookIntegrityOnDisk(filePath);
+    if (!integrity.ok) {
+      const report: BookIntegrityReport = {
+        ok: false,
+        bookId,
+        quickCheckResult: integrity.quickCheckResult,
+        schemaVersion: integrity.schemaVersion,
+        expectedVersion: integrity.expectedVersion,
+        error: integrity.error,
+        backups: this.listBackups(bookId),
+      };
+      throw new Error(`CORRUPT_BOOK:${JSON.stringify(report)}`);
+    }
+
     const record = this.withBookDb(bookId, (db) => this.readBookRecordFromDb(db));
     if (!record) return null;
 
@@ -1196,6 +1383,14 @@ export class SqliteBookRepository {
       initialized: true,
       lastOpenedBookId: record.id,
     });
+    return record;
+  }
+
+  async openBookWithBackup(bookId: string): Promise<BookRecord | null> {
+    const record = this.openBook(bookId);
+    if (record) {
+      await this.createBackup(bookId).catch(() => null);
+    }
     return record;
   }
 
@@ -1237,7 +1432,7 @@ export class SqliteBookRepository {
     const savedAt = new Date().toISOString();
     const paragraphs = this.withBookDb(targetBookId, (db) => {
       const tx = db.transaction(() => {
-        db.prepare(`
+        const res = db.prepare(`
           UPDATE scenes SET
             title = @title,
             chapter_number = @chapter_number,
@@ -1268,6 +1463,10 @@ export class SqliteBookRepository {
           spelling_issues_json: JSON.stringify(scene.spellingIssues || []),
         });
 
+        if (res.changes === 0) {
+          return null;
+        }
+
         db.prepare('UPDATE books_meta SET updated_at = ? WHERE id = ?').run(
           savedAt,
           targetBookId
@@ -1278,6 +1477,18 @@ export class SqliteBookRepository {
 
       return tx();
     });
+
+    if (!paragraphs) {
+      return { ok: false, savedAt };
+    }
+
+    if (
+      this.autoBackupIntervalMs > 0 &&
+      Date.now() - (this.lastBackupAtByBook.get(targetBookId) ?? 0) >=
+        this.autoBackupIntervalMs
+    ) {
+      void this.createBackup(targetBookId).catch(() => null);
+    }
 
     return { ok: true, savedAt, paragraphs };
   }
@@ -1363,6 +1574,442 @@ export class SqliteBookRepository {
       filename: `${slug}.json`,
       content: JSON.stringify(book, null, 2),
     };
+  }
+
+  async exportBookDocx(bookId: string): Promise<ExportBookResult> {
+    const book = this.openBook(bookId);
+    if (!book) {
+      return { ok: false, filename: '', content: '' };
+    }
+
+    const slug =
+      book.bookTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'book';
+
+    const buffer = await serializeBookToDocxBuffer(book);
+    return {
+      ok: true,
+      filename: `${slug}.docx`,
+      content: '',
+      contentBase64: buffer.toString('base64'),
+    };
+  }
+
+  async exportBookMythos(bookId: string): Promise<ExportBookResult> {
+    const book = this.openBook(bookId);
+    if (!book) {
+      return { ok: false, filename: '', content: '' };
+    }
+
+    const slug =
+      book.bookTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'book';
+
+    const tmpSnap = path.join(
+      this.booksDir,
+      `.export-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mythos`
+    );
+    const db = openBookDatabase(this.bookFilePath(bookId));
+    try {
+      await db.backup(tmpSnap);
+      const buf = await fs.promises.readFile(tmpSnap);
+      return {
+        ok: true,
+        filename: `${slug}.mythos`,
+        content: '',
+        contentBase64: buf.toString('base64'),
+      };
+    } finally {
+      db.close();
+      try {
+        fs.unlinkSync(tmpSnap);
+      } catch {
+        // Ignore cleanup
+      }
+    }
+  }
+
+  async importBookPackage(filePath: string): Promise<BookRecord> {
+    this.ensureDirs();
+    if (!fs.existsSync(filePath)) {
+      throw new Error('Selected package file was not found.');
+    }
+
+    const newBookId = `book-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const fd = fs.openSync(filePath, 'r');
+    const headerBuf = Buffer.alloc(16);
+    try {
+      fs.readSync(fd, headerBuf, 0, 16, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const isSqlite = headerBuf.toString('utf8', 0, 15) === 'SQLite format 3';
+    if (isSqlite) {
+      const check = checkBookIntegrityOnDisk(filePath);
+      if (!check.ok) {
+        throw new Error(
+          check.error || 'Imported .mythos file failed integrity verification.'
+        );
+      }
+
+      const destPath = this.bookFilePath(newBookId);
+      const tmpDest = `${destPath}.import-${process.pid}-${Date.now()}`;
+      fs.copyFileSync(filePath, tmpDest);
+      fs.renameSync(tmpDest, destPath);
+
+      const db = openBookDatabase(destPath);
+      try {
+        runMigrations(db);
+        const now = new Date().toISOString();
+        const existingMeta = db
+          .prepare('SELECT id FROM books_meta LIMIT 1')
+          .get() as { id: string } | undefined;
+        if (!existingMeta) {
+          throw new Error('Imported .mythos database contains no book metadata.');
+        }
+        db.pragma('foreign_keys = OFF');
+        const tx = db.transaction(() => {
+          db.prepare('UPDATE parts SET book_id = ?').run(newBookId);
+          db.prepare('UPDATE books_meta SET id = ?, updated_at = ?').run(
+            newBookId,
+            now
+          );
+        });
+        try {
+          tx();
+        } finally {
+          db.pragma('foreign_keys = ON');
+        }
+      } finally {
+        db.close();
+      }
+
+      const loaded = await this.openBookWithBackup(newBookId);
+      if (!loaded) {
+        throw new Error('Failed to load imported .mythos book.');
+      }
+      return loaded;
+    }
+
+    // JSON BookRecord export
+    const rawJson = await fs.promises.readFile(filePath, 'utf-8');
+    const parsed = JSON.parse(rawJson) as Partial<BookRecord>;
+    if (!parsed || !parsed.bookTitle || !parsed.scenes || !Array.isArray(parsed.binder)) {
+      throw new Error('Invalid JSON book export file.');
+    }
+
+    const now = new Date().toISOString();
+    const importedRecord: BookRecord = {
+      ...(parsed as BookRecord),
+      id: newBookId,
+      createdAt: parsed.createdAt || now,
+      updatedAt: now,
+    };
+
+    this.withBookDb(newBookId, (db) => {
+      this.writeBookRecordToDb(db, importedRecord);
+    });
+    const opened = await this.openBookWithBackup(newBookId);
+    return opened || importedRecord;
+  }
+
+  wipeDerivedAnalysisData(bookId: string): { totalParagraphs: number } {
+    return this.withBookDb(bookId, (db) => {
+      let totalParagraphs = 0;
+      const tx = db.transaction(() => {
+        db.prepare('DELETE FROM jobs').run();
+        db.prepare('DELETE FROM issues').run();
+        db.prepare('DELETE FROM relationships').run();
+        db.prepare('DELETE FROM event_participants').run();
+        db.prepare("DELETE FROM events WHERE origin != 'user'").run();
+        db.prepare('DELETE FROM state_changes').run();
+        db.prepare('DELETE FROM facts').run();
+        db.prepare('DELETE FROM scene_summaries').run();
+        db.prepare('DELETE FROM chapter_summaries').run();
+        db.prepare('DELETE FROM embeddings').run();
+        db.prepare('DELETE FROM paragraph_writing_issues').run();
+        db.prepare("DELETE FROM entities WHERE status = 'suggested'").run();
+        db.prepare(
+          'DELETE FROM aliases WHERE entity_id NOT IN (SELECT id FROM entities)'
+        ).run();
+        db.prepare(
+          "UPDATE books_meta SET synopsis = '', synopsis_hash = '', synopsis_updated_at = NULL"
+        ).run();
+        db.prepare(
+          "UPDATE paragraphs SET analyzed_hash = NULL, status = 'pending'"
+        ).run();
+
+        const row = db
+          .prepare('SELECT COUNT(*) AS cnt FROM paragraphs')
+          .get() as { cnt: number };
+        totalParagraphs = row?.cnt ?? 0;
+      });
+      tx();
+      return { totalParagraphs };
+    });
+  }
+
+  async commitImportedBook(
+    input: CommitImportInput,
+    jobId = '',
+    onProgress?: (ev: ImportProgressEvent) => void
+  ): Promise<BookRecord> {
+    const now = new Date().toISOString();
+    const bookId = `book-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const partId = `part-${Date.now()}-1`;
+    const variant =
+      input.coverVariant ||
+      COVER_VARIANTS[Math.floor(Math.random() * COVER_VARIANTS.length)];
+
+    const scenes: Record<string, SceneItem> = {};
+    const chapterNodes: BinderNode[] = [];
+    const expandedNodeIds: string[] = [partId];
+    let seqIdx = 0;
+    let firstSceneId = '';
+
+    const normalizedChapters =
+      input.chapters.length > 0
+        ? input.chapters
+        : [
+            {
+              title: 'Chapter 1',
+              chapterNumber: 1,
+              scenes: [{ title: 'Scene 1', contentHtml: '<p></p>' }],
+            },
+          ];
+
+    normalizedChapters.forEach((ch, chIdx) => {
+      const chId = `ch-${Date.now()}-${chIdx + 1}`;
+      const chapterNumber = chIdx + 1;
+      expandedNodeIds.push(chId);
+
+      const chScenes =
+        ch.scenes.length > 0
+          ? ch.scenes
+          : [{ title: 'Scene 1', contentHtml: '<p></p>' }];
+
+      const sceneNodes: BinderNode[] = [];
+      chScenes.forEach((sc, scIdx) => {
+        const sceneId = `scene-${Date.now()}-${chIdx + 1}-${scIdx + 1}`;
+        if (!firstSceneId) firstSceneId = sceneId;
+        const plain = sc.contentHtml
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const wordCount = plain ? plain.split(' ').length : 0;
+
+        scenes[sceneId] = {
+          id: sceneId,
+          parentId: chId,
+          type: 'scene',
+          title: sc.title.trim() || `Scene ${scIdx + 1}`,
+          chapterNumber,
+          sequenceIndex: seqIdx++,
+          storyTime: computeDefaultStoryTime(chapterNumber, seqIdx - 1),
+          timeMode: 'present',
+          povCharacterId: '',
+          dateline: '',
+          beatSummary: '',
+          locationId: '',
+          castIds: [],
+          contentHtml: sc.contentHtml || '<p></p>',
+          wordCount,
+          spellingIssues: [],
+        };
+
+        sceneNodes.push({
+          id: `b-${sceneId}`,
+          title: scenes[sceneId].title,
+          type: 'scene',
+          sceneId,
+        });
+      });
+
+      chapterNodes.push({
+        id: chId,
+        title: ch.title.trim() || `Chapter ${chapterNumber}`,
+        type: 'chapter',
+        chapterNumber,
+        isExpanded: chIdx < 3,
+        children: sceneNodes,
+      });
+    });
+
+    const record: BookRecord = {
+      id: bookId,
+      bookTitle: input.title.trim() || 'Imported Manuscript',
+      authorName: input.author.trim() || 'Author',
+      genre: input.genre?.trim() || undefined,
+      coverVariant: variant,
+      createdAt: now,
+      updatedAt: now,
+      totalChapters: normalizedChapters.length,
+      activeSceneId: firstSceneId,
+      expandedNodeIds,
+      binder: [
+        {
+          id: partId,
+          title: 'Part I',
+          type: 'part',
+          isExpanded: true,
+          children: chapterNodes,
+        },
+      ],
+      scenes,
+      entities: {},
+      relationships: [],
+      conflicts: [],
+      causalLinks: [],
+      worldEvents: [],
+      loreHistory: [],
+    };
+
+    const sceneList = Object.values(scenes).sort(
+      (a, b) => a.sequenceIndex - b.sequenceIndex
+    );
+    const totalScenes = sceneList.length;
+
+    onProgress?.({
+      jobId,
+      stage: 'saving',
+      percent: 10,
+      message: `Writing ${normalizedChapters.length} chapters to local database…`,
+      processedBlocks: 0,
+      totalBlocks: totalScenes,
+    });
+
+    const db = openBookDatabase(this.bookFilePath(bookId));
+    try {
+      const setupTx = db.transaction(() => {
+        db.prepare(`
+          INSERT INTO books_meta (
+            id, title, author, genre, cover_variant, total_chapters, active_scene_id,
+            expanded_node_ids_json, typography_override_json, theme_override,
+            timeline_filters_json, causal_links_json, lore_history_json,
+            created_at, updated_at
+          ) VALUES (
+            @id, @title, @author, @genre, @cover_variant, @total_chapters, @active_scene_id,
+            @expanded_node_ids_json, @typography_override_json, @theme_override,
+            @timeline_filters_json, @causal_links_json, @lore_history_json,
+            @created_at, @updated_at
+          )
+        `).run({
+          id: record.id,
+          title: record.bookTitle,
+          author: record.authorName,
+          genre: record.genre ?? null,
+          cover_variant: record.coverVariant,
+          total_chapters: record.totalChapters,
+          active_scene_id: record.activeSceneId ?? null,
+          expanded_node_ids_json: JSON.stringify(expandedNodeIds),
+          typography_override_json: null,
+          theme_override: null,
+          timeline_filters_json: null,
+          causal_links_json: '[]',
+          lore_history_json: '[]',
+          created_at: record.createdAt,
+          updated_at: record.updatedAt,
+        });
+
+        db.prepare(`
+          INSERT INTO parts (id, book_id, title, type, sort_order)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(partId, bookId, 'Part I', 'part', 0);
+
+        const insertChapter = db.prepare(`
+          INSERT INTO chapters (id, part_id, title, chapter_number, sort_order)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        chapterNodes.forEach((cn, idx) => {
+          insertChapter.run(cn.id, partId, cn.title, cn.chapterNumber ?? idx + 1, idx);
+        });
+      });
+      setupTx();
+
+      const insertScene = db.prepare(`
+        INSERT INTO scenes (
+          id, chapter_id, parent_id, title, chapter_number, sequence_index,
+          story_time, time_mode, pov_entity_id, location_entity_id, dateline,
+          epigraph, beat_summary, cast_ids_json, content_html, word_count,
+          spelling_issues_json
+        ) VALUES (
+          @id, @chapter_id, @parent_id, @title, @chapter_number, @sequence_index,
+          @story_time, @time_mode, @pov_entity_id, @location_entity_id, @dateline,
+          @epigraph, @beat_summary, @cast_ids_json, @content_html, @word_count,
+          @spelling_issues_json
+        )
+      `);
+
+      const BATCH_SIZE = 10;
+      for (let i = 0; i < totalScenes; i += BATCH_SIZE) {
+        const batch = sceneList.slice(i, i + BATCH_SIZE);
+        const batchTx = db.transaction(() => {
+          for (const sc of batch) {
+            insertScene.run({
+              id: sc.id,
+              chapter_id: sc.parentId,
+              parent_id: sc.parentId,
+              title: sc.title,
+              chapter_number: sc.chapterNumber,
+              sequence_index: sc.sequenceIndex,
+              story_time:
+                sc.storyTime ??
+                computeDefaultStoryTime(sc.chapterNumber, sc.sequenceIndex),
+              time_mode: 'present',
+              pov_entity_id: null,
+              location_entity_id: null,
+              dateline: '',
+              epigraph: null,
+              beat_summary: '',
+              cast_ids_json: '[]',
+              content_html: sc.contentHtml,
+              word_count: sc.wordCount,
+              spelling_issues_json: '[]',
+            });
+            syncSceneParagraphs(db, sc.id, sc.contentHtml);
+          }
+        });
+        batchTx();
+
+        const doneCount = Math.min(totalScenes, i + batch.length);
+        onProgress?.({
+          jobId,
+          stage: 'saving',
+          percent: Math.min(98, 15 + Math.round((doneCount / Math.max(1, totalScenes)) * 83)),
+          message: `Indexed ${doneCount} / ${totalScenes} scenes…`,
+          processedBlocks: doneCount,
+          totalBlocks: totalScenes,
+        });
+        if (doneCount < totalScenes) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+    } finally {
+      db.close();
+    }
+
+    const meta = this.readMeta();
+    this.writeMeta({
+      ...meta,
+      initialized: true,
+      lastOpenedBookId: record.id,
+    });
+
+    onProgress?.({
+      jobId,
+      stage: 'done',
+      percent: 100,
+      message: 'Manuscript imported cleanly.',
+      processedBlocks: totalScenes,
+      totalBlocks: totalScenes,
+    });
+
+    return record;
   }
 
   searchParagraphsFts(
@@ -1491,6 +2138,133 @@ export class SqliteBookRepository {
     return this.withBookDb(bookId, (db) => getSuggestedEntitiesFromDb(db));
   }
 
+  getEntityReviewBundle(bookId: string): EntityReviewBundle {
+    return this.withBookDb(bookId, (db) => getEntityReviewBundleFromDb(db));
+  }
+
+  bulkResolveSuggestedEntities(
+    bookId: string,
+    input: BulkEntityReviewInput
+  ): EntityReviewBundle {
+    return this.withBookDb(bookId, (db) =>
+      bulkResolveSuggestedEntitiesInDb(db, input)
+    );
+  }
+
+  getBookScanEstimate(
+    bookId: string,
+    measuredTokensPerSec?: number | null
+  ): BookScanEstimate {
+    return this.withBookDb(bookId, (db) => {
+      const chRows = db
+        .prepare(
+          `SELECT id AS chapterId, chapter_number AS chapterNumber, title
+           FROM chapters
+           ORDER BY sort_order ASC, chapter_number ASC`
+        )
+        .all() as Array<{
+        chapterId: string;
+        chapterNumber: number;
+        title: string;
+      }>;
+
+      const paraRows = db
+        .prepare(
+          `SELECT
+             s.chapter_id AS chapterId,
+             p.text AS text,
+             p.text_hash AS textHash,
+             p.analyzed_hash AS analyzedHash
+           FROM paragraphs p
+           JOIN scenes s ON s.id = p.scene_id`
+        )
+        .all() as Array<{
+        chapterId: string;
+        text: string;
+        textHash: string;
+        analyzedHash: string | null;
+      }>;
+
+      const byChapter = new Map<
+        string,
+        { paragraphCount: number; wordCount: number; pendingParagraphs: number }
+      >();
+      for (const ch of chRows) {
+        byChapter.set(ch.chapterId, {
+          paragraphCount: 0,
+          wordCount: 0,
+          pendingParagraphs: 0,
+        });
+      }
+
+      for (const p of paraRows) {
+        const bucket = byChapter.get(p.chapterId);
+        if (!bucket) continue;
+        bucket.paragraphCount += 1;
+        const words = p.text ? p.text.trim().split(/\s+/).filter(Boolean).length : 0;
+        bucket.wordCount += words;
+        if (!p.analyzedHash || p.analyzedHash !== p.textHash) {
+          bucket.pendingParagraphs += 1;
+        }
+      }
+
+      const chapters = chRows.map((ch) => {
+        const stats = byChapter.get(ch.chapterId)!;
+        return {
+          chapterNumber: Number(ch.chapterNumber),
+          title: ch.title,
+          paragraphCount: stats.paragraphCount,
+          wordCount: stats.wordCount,
+          pendingParagraphs: stats.pendingParagraphs,
+        };
+      });
+
+      const totalParagraphs = chapters.reduce(
+        (acc, c) => acc + c.paragraphCount,
+        0
+      );
+      const pendingParagraphs = chapters.reduce(
+        (acc, c) => acc + c.pendingParagraphs,
+        0
+      );
+      const totalWords = chapters.reduce((acc, c) => acc + c.wordCount, 0);
+
+      const tps =
+        typeof measuredTokensPerSec === 'number' &&
+        Number.isFinite(measuredTokensPerSec) &&
+        measuredTokensPerSec > 0
+          ? measuredTokensPerSec
+          : null;
+      const effectiveTps = tps ?? 20;
+      const avgWordsPerPara = totalParagraphs > 0 ? totalWords / totalParagraphs : 80;
+      const avgPromptTokens = Math.max(80, Math.round(avgWordsPerPara * 1.35)) + 320;
+      const quickTokensPerPara = 140 + avgPromptTokens * 0.15;
+      const fullTokensPerPara = 290 + avgPromptTokens * 0.18 + 80;
+
+      return {
+        bookId,
+        totalParagraphs,
+        pendingParagraphs,
+        totalWords,
+        measuredTokensPerSec: tps,
+        quickEstimatedSeconds:
+          totalParagraphs === 0
+            ? 0
+            : Math.max(1, Math.round((totalParagraphs * quickTokensPerPara) / effectiveTps)),
+        fullEstimatedSeconds:
+          totalParagraphs === 0
+            ? 0
+            : Math.max(1, Math.round((totalParagraphs * fullTokensPerPara) / effectiveTps)),
+        chapters: chapters.map(({ chapterNumber, title, paragraphCount, wordCount }) => ({
+          chapterNumber,
+          title,
+          paragraphCount,
+          wordCount,
+        })),
+      };
+    });
+  }
+
   confirmSuggestedEntity(bookId: string, entityId: string): SuggestedEntity[] {
     return this.withBookDb(bookId, (db) =>
       confirmSuggestedEntityInDb(db, entityId)
@@ -1581,12 +2355,117 @@ export class SqliteBookRepository {
   resolveConflict(
     bookId: string,
     conflictId: string,
-    resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe'
+    resolution: ConflictResolutionAction
   ): CanonConflict[] {
     const registry = this.registryStore.readConfig();
     return this.withBookDb(bookId, (db) =>
       resolveIssueInDb(db, { conflictId, resolution, registry })
     );
+  }
+
+  getPrecisionFeedback(bookId: string): BookPrecisionFeedback {
+    const defaultThreshold = this.getSettings().contradictionThreshold ?? 0.8;
+    return this.withBookDb(bookId, (db) =>
+      getPrecisionFeedbackFromDb(db, defaultThreshold)
+    );
+  }
+
+  getEffectiveContradictionThreshold(bookId: string): number {
+    const defaultThreshold = this.getSettings().contradictionThreshold ?? 0.8;
+    const feedback = this.getPrecisionFeedback(bookId);
+    const total =
+      feedback.acceptedCount + feedback.ignoredCount + feedback.intentionalCount;
+    return total >= 3 ? feedback.tunedThreshold : defaultThreshold;
+  }
+
+  listSeries(): SeriesRecord[] {
+    return this.seriesStore.listSeries();
+  }
+
+  getSeriesForBook(bookId: string): { series: SeriesRecord; order: number } | null {
+    return this.seriesStore.getSeriesForBook(bookId);
+  }
+
+  createSeries(input: {
+    name: string;
+    description?: string;
+    bookIds?: string[];
+  }): SeriesRecord {
+    const series = this.seriesStore.createSeries(input);
+    this.syncSeriesMetadataToBooks(series);
+    return series;
+  }
+
+  updateSeries(
+    seriesId: string,
+    patch: { name?: string; description?: string; bookIds?: string[] }
+  ): SeriesRecord | null {
+    const updated = this.seriesStore.updateSeries(seriesId, patch);
+    if (updated) {
+      this.syncSeriesMetadataToBooks(updated);
+    }
+    return updated;
+  }
+
+  deleteSeries(seriesId: string): boolean {
+    const existing = this.seriesStore.getSeriesById(seriesId);
+    const ok = this.seriesStore.deleteSeries(seriesId);
+    if (ok && existing) {
+      for (const bid of existing.bookIds) {
+        if (fs.existsSync(this.bookFilePath(bid))) {
+          this.withBookDb(bid, (db) => {
+            db.prepare(
+              'UPDATE books_meta SET series_id = NULL, series_order = 1 WHERE id = ?'
+            ).run(bid);
+          });
+        }
+      }
+    }
+    return ok;
+  }
+
+  assignBookToSeries(
+    bookId: string,
+    seriesId: string | null,
+    order?: number
+  ): LibraryIndex {
+    const prevSeries = this.seriesStore.getSeriesForBook(bookId);
+    const updated = this.seriesStore.assignBookToSeries(bookId, seriesId, order);
+    if (prevSeries && (!updated || updated.id !== prevSeries.series.id)) {
+      if (fs.existsSync(this.bookFilePath(bookId))) {
+        this.withBookDb(bookId, (db) => {
+          db.prepare(
+            'UPDATE books_meta SET series_id = NULL, series_order = 1 WHERE id = ?'
+          ).run(bookId);
+        });
+      }
+    }
+    if (updated) {
+      this.syncSeriesMetadataToBooks(updated);
+    }
+    return this.listBooks();
+  }
+
+  getSeriesSharedCanon(seriesId: string): SeriesSharedCanon | null {
+    const series = this.seriesStore.getSeriesById(seriesId);
+    if (!series) return null;
+    const registry = this.registryStore.readConfig();
+    return getSeriesSharedCanonData(
+      series,
+      (bid) => this.bookFilePath(bid),
+      registry
+    );
+  }
+
+  private syncSeriesMetadataToBooks(series: SeriesRecord): void {
+    series.bookIds.forEach((bid, idx) => {
+      if (!fs.existsSync(this.bookFilePath(bid))) return;
+      this.withBookDb(bid, (db) => {
+        db.prepare(
+          'UPDATE books_meta SET series_id = ?, series_order = ? WHERE id = ?'
+        ).run(series.id, idx + 1, bid);
+      });
+    });
   }
 
   updateCanonStateInBook(params: {

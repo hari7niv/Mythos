@@ -6,8 +6,13 @@ import { BookEditor } from '@/components/BookEditor';
 import { LoreDrawer } from '@/components/LoreDrawer';
 import { TimelineView } from '@/components/TimelineView';
 import { CharacterGraphView } from '@/components/CharacterGraphView';
+import { ReviewInboxView } from '@/components/ReviewInboxView';
+import { PrivacySettingsModal } from '@/components/PrivacySettingsModal';
+import { DiagnosticsModal } from '@/components/DiagnosticsModal';
 import { EntityDossierDrawer } from '@/components/EntityDossierDrawer';
 import { CommandPalette } from '@/components/CommandPalette';
+import { BookSafetyModal } from '@/components/BookSafetyModal';
+import { ScanBookModal } from '@/components/ScanBookModal';
 import { FirstRunWizardModal } from '@/components/FirstRunWizardModal';
 import { ModelsSettingsModal } from '@/components/ModelsSettingsModal';
 import { AttributeRegistryModal } from '@/components/AttributeRegistryModal';
@@ -35,12 +40,22 @@ export const App: React.FC = () => {
     setCommandPaletteOpen,
     deletedStructureUndo,
     undoDeleteBinderNode,
+    currentBookId,
+    bookTitle,
+    corruptBookReport,
+    dismissCorruptBookReport,
+    scanPromptBookId,
+    dismissScanPrompt,
   } = useStudioStore();
 
   const draggingLeft = useRef(false);
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [safetyOpen, setSafetyOpen] = useState(false);
+  const [scanModalOpen, setScanModalOpen] = useState(false);
   const [modelsConfigured, setModelsConfigured] = useState(true);
   const [attributesOpen, setAttributesOpen] = useState(false);
   const [writingSettingsOpen, setWritingSettingsOpen] = useState(false);
@@ -140,6 +155,9 @@ export const App: React.FC = () => {
       } else if (e.key === '3') {
         e.preventDefault();
         setActiveTab('graph');
+      } else if (e.key === '4') {
+        e.preventDefault();
+        setActiveTab('inbox');
       } else if (e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(true);
@@ -183,8 +201,12 @@ export const App: React.FC = () => {
           setTypographyOpen(true);
         }}
         onOpenModels={() => setModelsOpen(true)}
+        onOpenPrivacy={() => setPrivacyOpen(true)}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onOpenAttributes={() => setAttributesOpen(true)}
         onOpenWritingSettings={() => setWritingSettingsOpen(true)}
+        onOpenBookSafety={() => setSafetyOpen(true)}
+        onOpenScanBook={() => setScanModalOpen(true)}
       />
 
       {screen === 'library' ? (
@@ -218,12 +240,14 @@ export const App: React.FC = () => {
                 modelsConfigured={modelsConfigured}
                 onOpenModels={() => setModelsOpen(true)}
                 onOpenWritingSettings={() => setWritingSettingsOpen(true)}
+                onOpenScanBook={() => setScanModalOpen(true)}
               />
             </>
           )}
 
           {activeTab === 'timeline' && <TimelineView />}
           {activeTab === 'graph' && <CharacterGraphView />}
+          {activeTab === 'inbox' && <ReviewInboxView />}
 
           {loreDrawerOpen && <LoreDrawer />}
           <EntityDossierDrawer />
@@ -273,6 +297,22 @@ export const App: React.FC = () => {
           setWizardOpen(true);
         }}
       />
+      <PrivacySettingsModal
+        open={privacyOpen}
+        onClose={() => {
+          setPrivacyOpen(false);
+          refreshModelHealth();
+        }}
+        onOpenModels={() => {
+          setPrivacyOpen(false);
+          setModelsOpen(true);
+        }}
+      />
+      <DiagnosticsModal
+        open={diagnosticsOpen}
+        bookId={currentBookId || null}
+        onClose={() => setDiagnosticsOpen(false)}
+      />
       <AttributeRegistryModal
         open={attributesOpen}
         onClose={() => setAttributesOpen(false)}
@@ -280,6 +320,30 @@ export const App: React.FC = () => {
       <WritingSettingsModal
         open={writingSettingsOpen}
         onClose={() => setWritingSettingsOpen(false)}
+      />
+      <BookSafetyModal
+        open={Boolean(corruptBookReport) || safetyOpen}
+        bookId={corruptBookReport?.bookId || currentBookId || null}
+        bookTitle={corruptBookReport ? undefined : bookTitle}
+        initialIntegrityReport={corruptBookReport}
+        onClose={() => {
+          dismissCorruptBookReport();
+          setSafetyOpen(false);
+        }}
+      />
+      <ScanBookModal
+        open={Boolean(scanPromptBookId) || scanModalOpen}
+        bookId={scanPromptBookId || currentBookId || null}
+        bookTitle={bookTitle}
+        onClose={() => {
+          dismissScanPrompt();
+          setScanModalOpen(false);
+        }}
+        onOpenModels={() => {
+          dismissScanPrompt();
+          setScanModalOpen(false);
+          setModelsOpen(true);
+        }}
       />
 
       {workerBanner && (

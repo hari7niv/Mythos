@@ -12,6 +12,7 @@ const errors_1 = require("./errors");
 const ollama_1 = require("./ollama");
 const openaiCompatible_1 = require("./openaiCompatible");
 const types_1 = require("./types");
+const types_2 = require("./types");
 exports.DEFAULT_OLLAMA_LOOPBACK_URL = 'http://127.0.0.1:11434';
 exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = 'http://127.0.0.1:1234/v1';
 exports.SAMPLE_ONBOARDING_PARAGRAPH = 'Mara stepped into the Ashwood Archive with her brass lantern raised, her green eyes scanning the cracked slate floor. Behind her, Captain Rowan adjusted his iron cloak and reminded her that their truce would end at dawn.';
@@ -95,6 +96,9 @@ function recommendEmbeddingModel(models) {
     return scored[0]?.model.id ?? null;
 }
 async function detectLocalProviders(options) {
+    if ((0, types_1.isGlobalNetworkBlocked)()) {
+        return [];
+    }
     const timeoutMs = options?.timeoutMs ?? 2000;
     const targets = [
         {
@@ -109,7 +113,7 @@ async function detectLocalProviders(options) {
         },
     ];
     const results = await Promise.all(targets.map(async (target) => {
-        if (!(0, types_1.isLocalhostUrl)(target.baseUrl)) {
+        if (!(0, types_2.isLocalhostUrl)(target.baseUrl)) {
             return null;
         }
         const controller = new AbortController();

@@ -1,7 +1,13 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MIGRATIONS = void 0;
+exports.LATEST_SCHEMA_VERSION = exports.MIGRATIONS = void 0;
 exports.runMigrations = runMigrations;
+exports.checkBookIntegrityOnDisk = checkBookIntegrityOnDisk;
+const better_sqlite3_1 = __importDefault(require("better-sqlite3"));
+const fs_1 = __importDefault(require("fs"));
 exports.MIGRATIONS = [
     {
         id: 1,
@@ -339,6 +345,25 @@ exports.MIGRATIONS = [
       `);
         },
     },
+    {
+        id: 7,
+        name: '007_inbox_precision_and_series',
+        up: (db) => {
+            db.exec(`
+        ALTER TABLE books_meta ADD COLUMN series_id TEXT;
+        ALTER TABLE books_meta ADD COLUMN series_order INTEGER NOT NULL DEFAULT 1;
+
+        CREATE TABLE IF NOT EXISTS precision_feedback (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          accepted_count INTEGER NOT NULL DEFAULT 0,
+          ignored_count INTEGER NOT NULL DEFAULT 0,
+          intentional_count INTEGER NOT NULL DEFAULT 0,
+          tuned_threshold REAL NOT NULL DEFAULT 0.8,
+          updated_at TEXT NOT NULL
+        );
+      `);
+        },
+    },
 ];
 function runMigrations(db) {
     db.exec(`
@@ -365,4 +390,88 @@ function runMigrations(db) {
         newlyApplied.push(migration.id);
     }
     return newlyApplied;
+}
+exports.LATEST_SCHEMA_VERSION = exports.MIGRATIONS[exports.MIGRATIONS.length - 1].id;
+function checkBookIntegrityOnDisk(filePath) {
+    if (!fs_1.default.existsSync(filePath)) {
+        return {
+            ok: false,
+            quickCheckResult: 'missing',
+            schemaVersion: 0,
+            expectedVersion: exports.LATEST_SCHEMA_VERSION,
+            error: 'Book database file does not exist.',
+        };
+    }
+    let db = null;
+    try {
+        db = new better_sqlite3_1.default(filePath, { fileMustExist: true });
+        const qcRows = db.pragma('quick_check(10)');
+        const qcText = qcRows.map((r) => r.quick_check).filter(Boolean).join('; ') || 'unknown';
+        const quickOk = qcRows.length > 0 &&
+            qcRows.every((r) => (r.quick_check || '').toLowerCase() === 'ok');
+        if (!quickOk) {
+            return {
+                ok: false,
+                quickCheckResult: qcText,
+                schemaVersion: 0,
+                expectedVersion: exports.LATEST_SCHEMA_VERSION,
+                error: `SQLite quick_check failed: ${qcText}`,
+            };
+        }
+        const migrationsTable = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migrations'")
+            .get();
+        let schemaVersion = 0;
+        if (migrationsTable) {
+            const verRow = db
+                .prepare('SELECT COALESCE(MAX(id), 0) AS ver FROM migrations')
+                .get();
+            schemaVersion = verRow?.ver ?? 0;
+            if (schemaVersion > exports.LATEST_SCHEMA_VERSION) {
+                return {
+                    ok: false,
+                    quickCheckResult: 'ok',
+                    schemaVersion,
+                    expectedVersion: exports.LATEST_SCHEMA_VERSION,
+                    error: `Book schema version v${schemaVersion} is newer than supported v${exports.LATEST_SCHEMA_VERSION}. Please update Mythos.`,
+                };
+            }
+        }
+        // If book has been migrated, ensure core tables exist
+        const coreTables = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('books_meta','scenes','paragraphs')")
+            .all();
+        if (schemaVersion > 0 && coreTables.length < 3) {
+            return {
+                ok: false,
+                quickCheckResult: 'missing-tables',
+                schemaVersion,
+                expectedVersion: exports.LATEST_SCHEMA_VERSION,
+                error: 'Book database is missing required core manuscript tables.',
+            };
+        }
+        return {
+            ok: true,
+            quickCheckResult: 'ok',
+            schemaVersion,
+            expectedVersion: exports.LATEST_SCHEMA_VERSION,
+        };
+    }
+    catch (err) {
+        return {
+            ok: false,
+            quickCheckResult: 'corrupt',
+            schemaVersion: 0,
+            expectedVersion: exports.LATEST_SCHEMA_VERSION,
+            error: err instanceof Error ? err.message : String(err),
+        };
+    }
+    finally {
+        try {
+            db?.close();
+        }
+        catch {
+            // Ignore close error on corrupt DB
+        }
+    }
 }

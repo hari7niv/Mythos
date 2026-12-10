@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
+  Layers,
   LayoutGrid,
   List,
   MoreHorizontal,
   Plus,
   Search,
+  Trash2,
+  Upload,
   X,
 } from 'lucide-react';
+import { BookSafetyModal } from '@/components/BookSafetyModal';
+import { ImportManuscriptModal } from '@/components/ImportManuscriptModal';
+import { SeriesCanonModal } from '@/components/SeriesCanonModal';
 import { useStudioStore } from '@/store/useStudioStore';
 import type { BookMeta, CoverVariant } from '@/types/studio';
 
@@ -35,6 +43,7 @@ function formatDateLabel(iso: string): string {
 export const LibraryView: React.FC = () => {
   const {
     books,
+    series,
     lastOpenedBookId,
     libraryLoading,
     libraryError,
@@ -48,14 +57,27 @@ export const LibraryView: React.FC = () => {
     undoDeleteBook,
     exportBook,
     openSampleBook,
+    createSeries,
+    assignBookToSeries,
+    deleteSeries,
+    reorderSeriesBook,
   } = useStudioStore();
 
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [viewMode, setViewMode] = useState<'grid' | 'list' | 'series'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'updated' | 'title'>('updated');
 
+  // Series dialogs
+  const [newSeriesOpen, setNewSeriesOpen] = useState(false);
+  const [newSeriesName, setNewSeriesName] = useState('');
+  const [newSeriesDesc, setNewSeriesDesc] = useState('');
+  const [assignSeriesTarget, setAssignSeriesTarget] = useState<BookMeta | null>(null);
+  const [selectedSeriesId, setSelectedSeriesId] = useState<string>('');
+  const [seriesCanonId, setSeriesCanonId] = useState<string | null>(null);
+
   // New book dialog
   const [newDialogOpen, setNewDialogOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newAuthor, setNewAuthor] = useState('');
   const [newGenre, setNewGenre] = useState('');
@@ -68,6 +90,7 @@ export const LibraryView: React.FC = () => {
 
   // Delete confirmation dialog
   const [deleteTarget, setDeleteTarget] = useState<BookMeta | null>(null);
+  const [safetyTarget, setSafetyTarget] = useState<BookMeta | null>(null);
 
   // Card dropdown / context menu
   const [menuBookId, setMenuBookId] = useState<string | null>(null);
@@ -149,6 +172,19 @@ export const LibraryView: React.FC = () => {
     setRenameTarget(null);
   };
 
+  const handleCreateSeriesSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSeriesName.trim()) return;
+    await createSeries({
+      name: newSeriesName.trim(),
+      description: newSeriesDesc.trim() || undefined,
+    });
+    setNewSeriesName('');
+    setNewSeriesDesc('');
+    setNewSeriesOpen(false);
+    setViewMode('series');
+  };
+
   if (libraryLoading) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 bg-bg">
@@ -194,6 +230,22 @@ export const LibraryView: React.FC = () => {
                 Continue “{lastOpenedBook.title}”
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setNewSeriesOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-control border border-border bg-bg text-xs font-medium text-text hover:bg-surface transition-colors duration-ui"
+            >
+              <Layers className="w-4 h-4" strokeWidth={1.5} />
+              <span>New series</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setImportModalOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-control border border-border bg-bg text-xs font-medium text-text hover:bg-surface transition-colors duration-ui"
+            >
+              <Upload className="w-4 h-4" strokeWidth={1.5} />
+              <span>Import</span>
+            </button>
             <button
               type="button"
               onClick={() => setNewDialogOpen(true)}
@@ -256,6 +308,18 @@ export const LibraryView: React.FC = () => {
                 >
                   <List className="w-4 h-4" strokeWidth={1.5} />
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('series')}
+                  aria-label="Series view"
+                  className={`p-1.5 rounded-control transition-colors duration-ui ${
+                    viewMode === 'series'
+                      ? 'bg-bg text-text shadow-sm'
+                      : 'text-text-muted hover:text-text'
+                  }`}
+                >
+                  <Layers className="w-4 h-4" strokeWidth={1.5} />
+                </button>
               </div>
             </div>
           </div>
@@ -267,11 +331,18 @@ export const LibraryView: React.FC = () => {
             <p className="text-sm text-text-muted">
               Your local library has no books yet.
             </p>
-            <div className="flex items-center justify-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setImportModalOpen(true)}
+                className="px-4 py-2 rounded-control bg-accent text-bg text-sm font-medium hover:opacity-90 transition-opacity duration-ui"
+              >
+                Import manuscript
+              </button>
               <button
                 type="button"
                 onClick={() => setNewDialogOpen(true)}
-                className="px-4 py-2 rounded-control bg-accent text-bg text-sm font-medium hover:opacity-90 transition-opacity duration-ui"
+                className="px-4 py-2 rounded-control border border-border bg-bg text-sm font-medium text-text hover:bg-surface transition-colors duration-ui"
               >
                 Create your first book
               </button>
@@ -294,6 +365,129 @@ export const LibraryView: React.FC = () => {
             >
               Clear search
             </button>
+          </div>
+        ) : viewMode === 'series' ? (
+          <div className="space-y-5">
+            {series.length === 0 ? (
+              <div className="py-14 text-center rounded-surface border border-border bg-surface/40 space-y-3">
+                <Layers className="w-6 h-6 mx-auto text-text-muted" />
+                <p className="text-sm text-text-muted">
+                  No series created yet. Group books into a series to share character
+                  canon and check continuity across books.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setNewSeriesOpen(true)}
+                  className="px-3.5 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90"
+                >
+                  Create a series
+                </button>
+              </div>
+            ) : (
+              series.map((s) => {
+                const orderedBooks = s.bookIds
+                  .map((bid) => books.find((b) => b.id === bid))
+                  .filter(Boolean) as BookMeta[];
+                return (
+                  <section
+                    key={s.id}
+                    className="rounded-surface border border-border bg-bg p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-text flex items-center gap-2">
+                          <Layers className="w-4 h-4 text-accent" />
+                          <span>{s.name}</span>
+                        </h2>
+                        {s.description && (
+                          <p className="text-xs text-text-muted mt-0.5">
+                            {s.description}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSeriesCanonId(s.id)}
+                          className="px-2.5 py-1 rounded-control border border-border bg-surface text-xs font-medium text-text hover:bg-bg"
+                        >
+                          Shared canon
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteSeries(s.id)}
+                          aria-label={`Delete series ${s.name}`}
+                          className="p-1.5 rounded-control text-text-muted hover:text-danger hover:bg-surface"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {orderedBooks.length === 0 ? (
+                      <p className="text-xs text-text-muted py-2">
+                        No books assigned yet. Open a book’s menu (···) and choose
+                        “Assign to series…”.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-border rounded-control border border-border overflow-hidden">
+                        {orderedBooks.map((b, idx) => (
+                          <div
+                            key={b.id}
+                            className="px-3 py-2 bg-surface/30 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openBook(b.id)}
+                              className="min-w-0 flex-1 text-left flex items-center gap-3 hover:text-accent"
+                            >
+                              <span className="px-2 py-0.5 rounded bg-bg border border-border font-medium tabular-nums shrink-0">
+                                Book {idx + 1}
+                              </span>
+                              <span className="font-medium text-text truncate">
+                                {b.title}
+                              </span>
+                              <span className="text-text-muted tabular-nums shrink-0">
+                                {b.wordCount.toLocaleString()} words
+                              </span>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => void reorderSeriesBook(s.id, b.id, 'up')}
+                                aria-label={`Move ${b.title} earlier`}
+                                className="p-1 rounded hover:bg-bg text-text-muted hover:text-text disabled:opacity-30"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === orderedBooks.length - 1}
+                                onClick={() =>
+                                  void reorderSeriesBook(s.id, b.id, 'down')
+                                }
+                                aria-label={`Move ${b.title} later`}
+                                className="p-1 rounded hover:bg-bg text-text-muted hover:text-text disabled:opacity-30"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void assignBookToSeries(b.id, null)}
+                                className="px-2 py-0.5 rounded text-text-muted hover:text-danger hover:bg-bg"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                );
+              })
+            )}
           </div>
         ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -340,6 +534,11 @@ export const LibraryView: React.FC = () => {
                     <div className="text-xs text-text-muted truncate mt-0.5 tabular-nums">
                       {book.wordCount.toLocaleString()} words · {formatDateLabel(book.updatedAt)}
                     </div>
+                    {book.seriesName && (
+                      <div className="text-[11px] text-accent truncate mt-0.5">
+                        {book.seriesName} · Book {book.seriesOrder ?? 1}
+                      </div>
+                    )}
                   </button>
 
                   <div className="relative" ref={menuBookId === book.id ? menuRef : undefined}>
@@ -369,6 +568,10 @@ export const LibraryView: React.FC = () => {
                           setMenuBookId(null);
                           duplicateBook(book.id);
                         }}
+                        onExportDocx={() => {
+                          setMenuBookId(null);
+                          exportBook(book.id, 'docx');
+                        }}
                         onExportMarkdown={() => {
                           setMenuBookId(null);
                           exportBook(book.id, 'markdown');
@@ -376,6 +579,19 @@ export const LibraryView: React.FC = () => {
                         onExportJson={() => {
                           setMenuBookId(null);
                           exportBook(book.id, 'json');
+                        }}
+                        onExportMythos={() => {
+                          setMenuBookId(null);
+                          exportBook(book.id, 'mythos');
+                        }}
+                        onBackups={() => {
+                          setMenuBookId(null);
+                          setSafetyTarget(book);
+                        }}
+                        onAssignSeries={() => {
+                          setMenuBookId(null);
+                          setSelectedSeriesId(book.seriesId || series[0]?.id || '');
+                          setAssignSeriesTarget(book);
                         }}
                         onDelete={() => {
                           setMenuBookId(null);
@@ -445,6 +661,10 @@ export const LibraryView: React.FC = () => {
                         setMenuBookId(null);
                         duplicateBook(book.id);
                       }}
+                      onExportDocx={() => {
+                        setMenuBookId(null);
+                        exportBook(book.id, 'docx');
+                      }}
                       onExportMarkdown={() => {
                         setMenuBookId(null);
                         exportBook(book.id, 'markdown');
@@ -452,6 +672,19 @@ export const LibraryView: React.FC = () => {
                       onExportJson={() => {
                         setMenuBookId(null);
                         exportBook(book.id, 'json');
+                      }}
+                      onExportMythos={() => {
+                        setMenuBookId(null);
+                        exportBook(book.id, 'mythos');
+                      }}
+                      onBackups={() => {
+                        setMenuBookId(null);
+                        setSafetyTarget(book);
+                      }}
+                      onAssignSeries={() => {
+                        setMenuBookId(null);
+                        setSelectedSeriesId(book.seriesId || series[0]?.id || '');
+                        setAssignSeriesTarget(book);
                       }}
                       onDelete={() => {
                         setMenuBookId(null);
@@ -465,6 +698,154 @@ export const LibraryView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ImportManuscriptModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+      />
+      <BookSafetyModal
+        open={Boolean(safetyTarget)}
+        bookId={safetyTarget?.id || null}
+        bookTitle={safetyTarget?.title}
+        onClose={() => setSafetyTarget(null)}
+      />
+      <SeriesCanonModal
+        open={Boolean(seriesCanonId)}
+        seriesId={seriesCanonId}
+        onClose={() => setSeriesCanonId(null)}
+      />
+
+      {/* New Series Dialog */}
+      {newSeriesOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-text/25 p-4"
+          onClick={() => setNewSeriesOpen(false)}
+        >
+          <form
+            onSubmit={handleCreateSeriesSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-surface border border-border bg-bg shadow-float p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-text">New series</h2>
+              <button
+                type="button"
+                onClick={() => setNewSeriesOpen(false)}
+                className="p-1 rounded-control text-text-muted hover:text-text"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-text mb-1">
+                  Series name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newSeriesName}
+                  onChange={(e) => setNewSeriesName(e.target.value)}
+                  placeholder="The Ironbound Chronicles"
+                  className="w-full px-3 py-2 rounded-control border border-border bg-bg text-sm text-text outline-none focus:border-accent"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-text mb-1">
+                  Notes (optional)
+                </label>
+                <input
+                  type="text"
+                  value={newSeriesDesc}
+                  onChange={(e) => setNewSeriesDesc(e.target.value)}
+                  placeholder="Shared character & world canon"
+                  className="w-full px-3 py-2 rounded-control border border-border bg-bg text-sm text-text outline-none focus:border-accent"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewSeriesOpen(false)}
+                className="px-3 py-1.5 rounded-control text-xs text-text-muted hover:text-text"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90"
+              >
+                Create series
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Assign Book to Series Dialog */}
+      {assignSeriesTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-text/25 p-4"
+          onClick={() => setAssignSeriesTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-label="Assign book to series"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-surface border border-border bg-bg shadow-float p-5 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-text">
+              Series membership
+            </h2>
+            <p className="text-xs text-text-muted">
+              Choose which series “{assignSeriesTarget.title}” belongs to so it
+              shares character &amp; place canon across books.
+            </p>
+            {series.length === 0 ? (
+              <p className="text-xs text-text-muted">
+                No series created yet. Create a series first to assign books.
+              </p>
+            ) : (
+              <select
+                aria-label="Select series"
+                value={selectedSeriesId}
+                onChange={(e) => setSelectedSeriesId(e.target.value)}
+                className="w-full px-3 py-2 rounded-control border border-border bg-bg text-xs text-text"
+              >
+                <option value="">None (standalone book)</option>
+                {series.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.bookIds.length} books)
+                  </option>
+                ))}
+              </select>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAssignSeriesTarget(null)}
+                className="px-3 py-1.5 rounded-control text-xs text-text-muted hover:text-text"
+              >
+                Cancel
+              </button>
+              {series.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const bid = assignSeriesTarget.id;
+                    const sid = selectedSeriesId || null;
+                    setAssignSeriesTarget(null);
+                    await assignBookToSeries(bid, sid);
+                  }}
+                  className="px-3.5 py-1.5 rounded-control bg-accent text-bg text-xs font-medium hover:opacity-90"
+                >
+                  Save
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* New Book Dialog */}
       {newDialogOpen && (
@@ -652,20 +1033,28 @@ const CardMenu: React.FC<{
   onOpen: () => void;
   onRename: () => void;
   onDuplicate: () => void;
+  onExportDocx: () => void;
   onExportMarkdown: () => void;
   onExportJson: () => void;
+  onExportMythos: () => void;
+  onBackups: () => void;
+  onAssignSeries: () => void;
   onDelete: () => void;
 }> = ({
   onOpen,
   onRename,
   onDuplicate,
+  onExportDocx,
   onExportMarkdown,
   onExportJson,
+  onExportMythos,
+  onBackups,
+  onAssignSeries,
   onDelete,
 }) => (
   <div
     role="menu"
-    className="absolute right-0 mt-1 w-44 rounded-surface border border-border bg-bg shadow-float p-1 z-40 text-xs"
+    className="absolute right-0 mt-1 w-48 rounded-surface border border-border bg-bg shadow-float p-1 z-40 text-xs"
   >
     <button
       type="button"
@@ -688,7 +1077,28 @@ const CardMenu: React.FC<{
     >
       Duplicate
     </button>
+    <button
+      type="button"
+      onClick={onBackups}
+      className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface"
+    >
+      Backups &amp; restore…
+    </button>
+    <button
+      type="button"
+      onClick={onAssignSeries}
+      className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface"
+    >
+      Assign to series…
+    </button>
     <div className="my-1 border-t border-border" />
+    <button
+      type="button"
+      onClick={onExportDocx}
+      className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface"
+    >
+      Export Word (.docx)
+    </button>
     <button
       type="button"
       onClick={onExportMarkdown}
@@ -702,6 +1112,13 @@ const CardMenu: React.FC<{
       className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface"
     >
       Export JSON
+    </button>
+    <button
+      type="button"
+      onClick={onExportMythos}
+      className="w-full text-left px-3 py-1.5 rounded-control text-text hover:bg-surface"
+    >
+      Export .mythos copy
     </button>
     <div className="my-1 border-t border-border" />
     <button

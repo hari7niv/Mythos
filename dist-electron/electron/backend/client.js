@@ -10,6 +10,14 @@ const STREAMING_OR_LONG_METHODS = new Set([
     'aiAskLore',
     'modelsPullOllamaModel',
     'writingRecheckScene',
+    'libraryParseManuscriptFile',
+    'libraryParseManuscriptText',
+    'libraryCommitImportedBook',
+    'libraryCreateBackup',
+    'libraryRestoreBackup',
+    'libraryImportBookPackage',
+    'exportBook',
+    'openBook',
     'shutdown',
 ]);
 class BackendClient {
@@ -23,6 +31,9 @@ class BackendClient {
     nextId = 1;
     disposed = false;
     restartAttempts = 0;
+    totalRestarts = 0;
+    lastRestartAt = null;
+    lastRestartReason = null;
     restartTimer = null;
     healthyResetTimer = null;
     secrets = {};
@@ -37,6 +48,9 @@ class BackendClient {
     projectDeltaListeners = new Set();
     askStoryStreamListeners = new Set();
     writingIssuesListeners = new Set();
+    importProgressListeners = new Set();
+    rebuildProgressListeners = new Set();
+    scanProgressListeners = new Set();
     workerStatusListeners = new Set();
     constructor(userDataPath, workerScriptPath, options) {
         this.userDataPath = userDataPath;
@@ -91,6 +105,15 @@ class BackendClient {
                 else if (msg.channel === 'writing:issuesChanged') {
                     this.writingIssuesListeners.forEach((cb) => cb(msg.payload));
                 }
+                else if (msg.channel === 'library:importProgress') {
+                    this.importProgressListeners.forEach((cb) => cb(msg.payload));
+                }
+                else if (msg.channel === 'jobs:rebuildProgress') {
+                    this.rebuildProgressListeners.forEach((cb) => cb(msg.payload));
+                }
+                else if (msg.channel === 'jobs:scanProgress') {
+                    this.scanProgressListeners.forEach((cb) => cb(msg.payload));
+                }
                 return;
             }
             const entry = this.pending.get(msg.id);
@@ -128,6 +151,9 @@ class BackendClient {
                 return;
             }
             this.restartAttempts += 1;
+            this.totalRestarts += 1;
+            this.lastRestartAt = new Date().toISOString();
+            this.lastRestartReason = reason;
             const attempt = this.restartAttempts;
             const delayMs = Math.min(16_000, this.restartBaseDelayMs * Math.pow(2, attempt - 1));
             this.emitWorkerStatus({
@@ -268,6 +294,24 @@ class BackendClient {
             this.workerStatusListeners.delete(cb);
         };
     }
+    onImportProgress(cb) {
+        this.importProgressListeners.add(cb);
+        return () => {
+            this.importProgressListeners.delete(cb);
+        };
+    }
+    onRebuildProgress(cb) {
+        this.rebuildProgressListeners.add(cb);
+        return () => {
+            this.rebuildProgressListeners.delete(cb);
+        };
+    }
+    onScanProgress(cb) {
+        this.scanProgressListeners.add(cb);
+        return () => {
+            this.scanProgressListeners.delete(cb);
+        };
+    }
     setSecrets(secrets, keychainAvailable = true) {
         this.secrets = { ...(secrets || {}) };
         this.keychainAvailable = keychainAvailable;
@@ -306,6 +350,38 @@ class BackendClient {
     exportBook(bookId, format) {
         return this.call('exportBook', bookId, format);
     }
+    libraryCheckBookIntegrity(bookId) {
+        return this.call('libraryCheckBookIntegrity', bookId);
+    }
+    libraryListBackups(bookId) {
+        return this.call('libraryListBackups', bookId);
+    }
+    libraryCreateBackup(bookId) {
+        return this.call('libraryCreateBackup', bookId);
+    }
+    libraryRestoreBackup(bookId, filename) {
+        return this.call('libraryRestoreBackup', bookId, filename);
+    }
+    libraryImportBookPackage(filePath) {
+        return this.call('libraryImportBookPackage', filePath).then((b) => {
+            if (b?.id)
+                this.activeBookIds.add(b.id);
+            return b;
+        });
+    }
+    libraryParseManuscriptFile(filePath, jobId) {
+        return this.call('libraryParseManuscriptFile', filePath, jobId);
+    }
+    libraryParseManuscriptText(input) {
+        return this.call('libraryParseManuscriptText', input);
+    }
+    libraryCommitImportedBook(input, jobId) {
+        return this.call('libraryCommitImportedBook', input, jobId).then((b) => {
+            if (b?.id)
+                this.activeBookIds.add(b.id);
+            return b;
+        });
+    }
     seedSampleBook() {
         return this.call('seedSampleBook');
     }
@@ -329,6 +405,12 @@ class BackendClient {
     }
     modelsSetLocalOnly(localOnly) {
         return this.call('modelsSetLocalOnly', localOnly);
+    }
+    modelsSetBlockAllNetwork(blockAllNetwork) {
+        return this.call('modelsSetBlockAllNetwork', blockAllNetwork);
+    }
+    modelsGetPrivacyReport() {
+        return this.call('modelsGetPrivacyReport');
     }
     modelsSetTrustedLanHosts(hosts) {
         return this.call('modelsSetTrustedLanHosts', hosts);
@@ -369,6 +451,39 @@ class BackendClient {
     jobsRescanBook(bookId) {
         return this.call('jobsRescanBook', bookId);
     }
+    jobsRebuildAnalysis(bookId) {
+        return this.call('jobsRebuildAnalysis', bookId);
+    }
+    jobsCancelRebuildAnalysis(bookId) {
+        return this.call('jobsCancelRebuildAnalysis', bookId);
+    }
+    jobsResumeRebuildAnalysis(bookId) {
+        return this.call('jobsResumeRebuildAnalysis', bookId);
+    }
+    jobsGetRebuildProgress(bookId) {
+        return this.call('jobsGetRebuildProgress', bookId);
+    }
+    jobsGetBookScanEstimate(bookId) {
+        return this.call('jobsGetBookScanEstimate', bookId);
+    }
+    jobsStartBookScan(bookId, mode, opts) {
+        return this.call('jobsStartBookScan', bookId, mode, opts);
+    }
+    jobsPauseBookScan(bookId) {
+        return this.call('jobsPauseBookScan', bookId);
+    }
+    jobsResumeBookScan(bookId) {
+        return this.call('jobsResumeBookScan', bookId);
+    }
+    jobsCancelBookScan(bookId) {
+        return this.call('jobsCancelBookScan', bookId);
+    }
+    jobsGetBookScanProgress(bookId) {
+        return this.call('jobsGetBookScanProgress', bookId);
+    }
+    jobsFinishEntityReview(bookId) {
+        return this.call('jobsFinishEntityReview', bookId);
+    }
     jobsGetStatus(bookId) {
         return this.call('jobsGetStatus', bookId);
     }
@@ -383,6 +498,12 @@ class BackendClient {
     }
     entitiesGetSuggested(bookId) {
         return this.call('entitiesGetSuggested', bookId);
+    }
+    entitiesGetReviewBundle(bookId) {
+        return this.call('entitiesGetReviewBundle', bookId);
+    }
+    entitiesBulkResolveSuggested(bookId, input) {
+        return this.call('entitiesBulkResolveSuggested', bookId, input);
     }
     entitiesConfirmSuggested(bookId, entityId) {
         return this.call('entitiesConfirmSuggested', bookId, entityId);
@@ -414,11 +535,32 @@ class BackendClient {
     canonGetIssues(bookId) {
         return this.call('canonGetIssues', bookId);
     }
+    canonGetPrecisionFeedback(bookId) {
+        return this.call('canonGetPrecisionFeedback', bookId);
+    }
     canonUpdateState(payload) {
         return this.call('canonUpdateState', payload);
     }
     canonResolveConflict(payload) {
         return this.call('canonResolveConflict', payload);
+    }
+    seriesList() {
+        return this.call('seriesList');
+    }
+    seriesCreate(input) {
+        return this.call('seriesCreate', input);
+    }
+    seriesUpdate(seriesId, patch) {
+        return this.call('seriesUpdate', seriesId, patch);
+    }
+    seriesDelete(seriesId) {
+        return this.call('seriesDelete', seriesId);
+    }
+    seriesAssignBook(bookId, seriesId, order) {
+        return this.call('seriesAssignBook', bookId, seriesId, order);
+    }
+    seriesGetSharedCanon(seriesId) {
+        return this.call('seriesGetSharedCanon', seriesId);
     }
     timelineQueryEvents(bookId, filter) {
         return this.call('timelineQueryEvents', bookId, filter);
@@ -461,6 +603,19 @@ class BackendClient {
     }
     writingGetLanguageToolStatus() {
         return this.call('writingGetLanguageToolStatus');
+    }
+    async diagnosticsGetReport(bookId) {
+        const workerReport = await this.call('diagnosticsGetReport', bookId ?? null);
+        return {
+            ...workerReport,
+            workerState: {
+                alive: this.workerAlive,
+                totalRestarts: this.totalRestarts,
+                consecutiveAttempts: this.restartAttempts,
+                lastRestartAt: this.lastRestartAt,
+                lastRestartReason: this.lastRestartReason,
+            },
+        };
     }
     async dispose() {
         if (this.disposed)

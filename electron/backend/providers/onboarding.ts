@@ -14,6 +14,7 @@ import {
 import { classifyProviderError } from './errors';
 import { OllamaProvider } from './ollama';
 import { OpenAICompatibleProvider } from './openaiCompatible';
+import { isGlobalNetworkBlocked } from './types';
 import { isLocalhostUrl, type LLMProvider } from './types';
 
 export const DEFAULT_OLLAMA_LOOPBACK_URL = 'http://127.0.0.1:11434';
@@ -112,6 +113,9 @@ export async function detectLocalProviders(options?: {
   lmStudioBaseUrl?: string;
   timeoutMs?: number;
 }): Promise<DetectedLocalProvider[]> {
+  if (isGlobalNetworkBlocked()) {
+    return [];
+  }
   const timeoutMs = options?.timeoutMs ?? 2000;
   const targets: Array<{
     kind: 'ollama' | 'lmstudio';

@@ -1,4 +1,4 @@
-export type ViewTab = 'write' | 'timeline' | 'graph';
+export type ViewTab = 'write' | 'timeline' | 'graph' | 'inbox';
 export type AppScreen = 'library' | 'editor';
 export type ThemeMode = 'paper' | 'matte' | 'sepia';
 export type EditorDisplayMode = 'draft' | 'typeset';
@@ -364,6 +364,32 @@ export type VerificationVerdict =
   | 'figurative'
   | 'unclear';
 
+export type IntentionalReason = 'disguise' | 'flashback' | 'unreliable_narrator';
+
+export type ConflictResolutionAction =
+  | 'update-canon'
+  | 'fix-text'
+  | 'disguise'
+  | 'flashback'
+  | 'unreliable_narrator'
+  | 'ignore'
+  | 'dismiss-maybe';
+
+export type ConflictRuleKind =
+  | 'trait_conflict'
+  | 'state_conflict'
+  | 'terminal_presence'
+  | 'impossible_transition';
+
+export type ConfidenceLabel = 'High' | 'Medium' | 'Maybe';
+
+export interface BookPrecisionFeedback {
+  acceptedCount: number;
+  ignoredCount: number;
+  intentionalCount: number;
+  tunedThreshold: number;
+}
+
 export interface CanonConflict {
   id: string;
   sceneId: string;
@@ -378,6 +404,11 @@ export interface CanonConflict {
   conflictingText: string;
   proposedValue: string;
   status: ConflictSeverity;
+  dbStatus?: 'open' | 'resolved' | 'ignored' | 'accepted_as_canon';
+  intentionalKind?: IntentionalReason | null;
+  ruleTriggered?: ConflictRuleKind | null;
+  ruleExplanation?: string | null;
+  reviewedAt?: string | null;
   note?: string;
   suggestedFix?: string;
   confidence?: number;
@@ -387,6 +418,9 @@ export interface CanonConflict {
   evidenceA?: string;
   sceneAId?: string | null;
   paragraphAIndex?: number | null;
+  sourceBookId?: string | null;
+  sourceBookTitle?: string | null;
+  sourceBookOrder?: number | null;
 }
 
 export interface SceneItem {
@@ -541,6 +575,49 @@ export interface BookMeta {
   chapterCount: number;
   updatedAt: string;
   createdAt: string;
+  seriesId?: string | null;
+  seriesOrder?: number | null;
+  seriesName?: string | null;
+}
+
+export interface SeriesRecord {
+  id: string;
+  name: string;
+  description?: string;
+  bookIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SeriesCanonEntityEntry {
+  name: string;
+  category: EntityCategory;
+  role: string;
+  aliases: string[];
+  booksPresent: Array<{
+    bookId: string;
+    bookTitle: string;
+    bookOrder: number;
+    entityId: string;
+  }>;
+  facts: Array<{
+    bookId: string;
+    bookTitle: string;
+    bookOrder: number;
+    globalStoryTime: number;
+    attribute: string;
+    value: string;
+    scope: FactScope;
+    certainty: FactCertainty;
+    evidence: string;
+    chapterNumber: number;
+  }>;
+}
+
+export interface SeriesSharedCanon {
+  series: SeriesRecord;
+  books: Array<{ bookId: string; title: string; order: number }>;
+  entities: SeriesCanonEntityEntry[];
 }
 
 export interface BookRecord extends ProjectPayload {
@@ -549,6 +626,8 @@ export interface BookRecord extends ProjectPayload {
   coverVariant: CoverVariant;
   createdAt: string;
   updatedAt: string;
+  seriesId?: string | null;
+  seriesOrder?: number | null;
   activeSceneId?: string;
   expandedNodeIds?: string[];
   typographyOverride?: TypographySettings | null;
@@ -559,6 +638,7 @@ export interface BookRecord extends ProjectPayload {
 export interface LibraryIndex {
   books: BookMeta[];
   lastOpenedBookId: string | null;
+  series?: SeriesRecord[];
 }
 
 export interface CreateBookInput {
@@ -568,7 +648,7 @@ export interface CreateBookInput {
   coverVariant?: CoverVariant;
 }
 
-export type ExportFormat = 'markdown' | 'json';
+export type ExportFormat = 'markdown' | 'json' | 'docx' | 'mythos';
 
 export type ProviderType = 'ollama' | 'openai-compatible' | 'anthropic';
 export type ModelRole = 'extraction' | 'verification' | 'askStory' | 'embeddings';
@@ -624,8 +704,78 @@ export interface RoleAssignment {
   keepAlive?: string;
 }
 
+export interface AllowedHostEntry {
+  origin: string;
+  kind: 'local' | 'trusted-lan' | 'cloud';
+  providerNames: string[];
+}
+
+export interface DiagnosticErrorEntry {
+  id: string;
+  timestamp: string;
+  level: 'warn' | 'error';
+  scope: string;
+  event: string;
+  message: string;
+  code?: string;
+}
+
+export interface DiagnosticsReport {
+  generatedAt: string;
+  appVersion: string;
+  platform: string;
+  electronVersion?: string;
+  nodeVersion?: string;
+  workerState: {
+    alive: boolean;
+    totalRestarts: number;
+    consecutiveAttempts: number;
+    lastRestartAt: string | null;
+    lastRestartReason: string | null;
+  };
+  privacy: PrivacyStatusReport;
+  providers: Array<
+    ProviderConfigPublic & {
+      health: ProviderHealth;
+    }
+  >;
+  roles: Record<ModelRole, RoleAssignment>;
+  structuredOutputWarnings: Record<string, boolean>;
+  queueState: {
+    bookId: string | null;
+    pendingCount: number;
+    runningCount: number;
+    failedCount: number;
+    pausedReason?: 'no-model' | 'model-unreachable' | null;
+    pausedMessage?: string | null;
+  };
+  database: {
+    bookId: string | null;
+    filePath: string | null;
+    sizeBytes: number | null;
+    totalLibraryBytes: number;
+    bookCount: number;
+    integrityOk: boolean | null;
+    quickCheckResult: string | null;
+    schemaVersion: number | null;
+    expectedVersion: number;
+  };
+  logFilePath: string;
+  recentErrors: DiagnosticErrorEntry[];
+}
+
+export interface PrivacyStatusReport {
+  blockAllNetwork: boolean;
+  localOnly: boolean;
+  hasCloudProviderAssigned: boolean;
+  allowedHosts: AllowedHostEntry[];
+  statement: string;
+  telemetryEnabled: false;
+}
+
 export interface ModelsSettingsState {
   localOnly: boolean;
+  blockAllNetwork: boolean;
   trustedLanHosts: string[];
   onboardingCompleted: boolean;
   keychainAvailable: boolean;
@@ -749,6 +899,177 @@ export interface ExportBookResult {
   filePath?: string;
   filename: string;
   content: string;
+  contentBase64?: string;
+}
+
+export type ImportSourceKind = 'docx' | 'md' | 'txt' | 'paste';
+
+export type ChapterBreakReason =
+  | 'heading-keyword'
+  | 'h1'
+  | 'h2'
+  | 'page-break'
+  | 'scene-break'
+  | 'single-chapter'
+  | 'manual';
+
+export interface ImportedSceneDraft {
+  id: string;
+  title: string;
+  contentHtml: string;
+  wordCount: number;
+  paragraphCount: number;
+}
+
+export interface ImportedChapterDraft {
+  id: string;
+  title: string;
+  chapterNumber: number;
+  sourceHeading?: string;
+  breakReason: ChapterBreakReason;
+  scenes: ImportedSceneDraft[];
+  wordCount: number;
+  previewExcerpt: string;
+}
+
+export interface ManuscriptImportPreview {
+  sourceKind: ImportSourceKind;
+  sourceName: string;
+  suggestedTitle: string;
+  chapters: ImportedChapterDraft[];
+  totalWords: number;
+  warnings: string[];
+}
+
+export interface ImportProgressEvent {
+  jobId: string;
+  stage: 'reading' | 'parsing' | 'splitting' | 'saving' | 'done' | 'error';
+  percent: number;
+  message: string;
+  processedBlocks?: number;
+  totalBlocks?: number;
+}
+
+export interface CommitImportInput {
+  title: string;
+  author: string;
+  genre?: string;
+  coverVariant?: CoverVariant;
+  chapters: Array<{
+    title: string;
+    chapterNumber: number;
+    scenes: Array<{
+      title: string;
+      contentHtml: string;
+    }>;
+  }>;
+}
+
+export interface BookBackupInfo {
+  id: string;
+  filename: string;
+  createdAt: string;
+  sizeBytes: number;
+  integrityOk: boolean;
+}
+
+export interface BookIntegrityReport {
+  ok: boolean;
+  bookId: string;
+  quickCheckResult: string;
+  schemaVersion: number;
+  expectedVersion: number;
+  error?: string;
+  backups: BookBackupInfo[];
+}
+
+export interface RebuildProgressEvent {
+  bookId: string;
+  state: 'idle' | 'running' | 'paused' | 'cancelled' | 'done' | 'error';
+  totalParagraphs: number;
+  completedParagraphs: number;
+  remainingParagraphs: number;
+  failedParagraphs: number;
+  percent: number;
+  message: string;
+}
+
+export type ScanMode = 'quick' | 'full';
+
+export interface BookScanChapterProgress {
+  chapterId: string;
+  chapterNumber: number;
+  title: string;
+  totalParagraphs: number;
+  completedParagraphs: number;
+  status: 'pending' | 'running' | 'done';
+}
+
+export interface BookScanEstimate {
+  bookId: string;
+  totalParagraphs: number;
+  pendingParagraphs: number;
+  totalWords: number;
+  measuredTokensPerSec: number | null;
+  quickEstimatedSeconds: number;
+  fullEstimatedSeconds: number;
+  chapters: Array<{
+    chapterNumber: number;
+    title: string;
+    paragraphCount: number;
+    wordCount: number;
+  }>;
+}
+
+export interface BookScanProgress {
+  bookId: string;
+  mode: ScanMode;
+  state:
+    | 'idle'
+    | 'scanning'
+    | 'paused'
+    | 'cancelled'
+    | 'entity-review'
+    | 'checking-continuity'
+    | 'done'
+    | 'error';
+  totalParagraphs: number;
+  completedParagraphs: number;
+  percent: number;
+  pausedReason?: 'no-model' | 'model-unreachable' | 'user' | null;
+  pausedMessage?: string | null;
+  chapters: BookScanChapterProgress[];
+  unreviewedEntityCount: number;
+  issuesFound?: number;
+}
+
+export interface EntityMergeSuggestion {
+  suggestedId: string;
+  suggestedName: string;
+  suggestedCategory: EntityCategory;
+  targetEntityId: string;
+  targetName: string;
+  reason: string;
+  confidence: number;
+}
+
+export interface EntityReviewBundle {
+  suggested: SuggestedEntity[];
+  confirmed: Array<{
+    id: string;
+    name: string;
+    category: EntityCategory;
+    role: string;
+    initials: string;
+    aliases: string[];
+  }>;
+  mergeSuggestions: EntityMergeSuggestion[];
+}
+
+export interface BulkEntityReviewInput {
+  confirmIds?: string[];
+  mergePairs?: Array<{ suggestedId: string; targetEntityId: string }>;
+  ignoreIds?: string[];
 }
 
 export interface LoreQueryScope {
@@ -791,6 +1112,29 @@ export interface ElectronAPI {
     deleteBook: (bookId: string) => Promise<{ ok: boolean }>;
     duplicateBook: (bookId: string) => Promise<BookRecord | null>;
     exportBook: (bookId: string, format: ExportFormat) => Promise<ExportBookResult>;
+    pickAndParseManuscript: (opts?: {
+      jobId?: string;
+    }) => Promise<{ canceled?: boolean; preview?: ManuscriptImportPreview; error?: string }>;
+    parseManuscriptText: (input: {
+      kind: 'md' | 'txt' | 'paste';
+      title?: string;
+      text: string;
+      jobId?: string;
+    }) => Promise<ManuscriptImportPreview>;
+    commitImportedBook: (
+      input: CommitImportInput,
+      jobId?: string
+    ) => Promise<BookRecord>;
+    onImportProgress: (cb: (ev: ImportProgressEvent) => void) => () => void;
+    checkBookIntegrity: (bookId: string) => Promise<BookIntegrityReport>;
+    listBackups: (bookId: string) => Promise<BookBackupInfo[]>;
+    createBackup: (bookId: string) => Promise<BookBackupInfo | null>;
+    restoreBackup: (bookId: string, filename: string) => Promise<BookRecord | null>;
+    pickAndImportBookPackage: () => Promise<{
+      canceled?: boolean;
+      book?: BookRecord;
+      error?: string;
+    }>;
     seedSampleBook: () => Promise<BookRecord>;
     getSettings: () => Promise<GlobalSettings>;
     saveSettings: (settings: GlobalSettings) => Promise<{ ok: boolean }>;
@@ -804,6 +1148,8 @@ export interface ElectronAPI {
     saveProvider: (input: ProviderConfigInput) => Promise<ModelsSettingsState>;
     deleteProvider: (providerId: string) => Promise<ModelsSettingsState>;
     setLocalOnly: (localOnly: boolean) => Promise<ModelsSettingsState>;
+    setBlockAllNetwork: (blockAllNetwork: boolean) => Promise<ModelsSettingsState>;
+    getPrivacyReport: () => Promise<PrivacyStatusReport>;
     setTrustedLanHosts: (hosts: string[]) => Promise<ModelsSettingsState>;
     setOnboardingCompleted: (completed: boolean) => Promise<ModelsSettingsState>;
     assignRole: (role: ModelRole, assignment: RoleAssignment) => Promise<ModelsSettingsState>;
@@ -826,6 +1172,23 @@ export interface ElectronAPI {
     syncParagraphs: (payload: SyncParagraphsPayload) => Promise<JobQueueSnapshot>;
     rescanChapter: (bookId: string, chapterNumber: number) => Promise<JobQueueSnapshot>;
     rescanBook: (bookId: string) => Promise<JobQueueSnapshot>;
+    getBookScanEstimate: (bookId: string) => Promise<BookScanEstimate>;
+    startBookScan: (
+      bookId: string,
+      mode: ScanMode,
+      opts?: { reviewEntitiesBeforeChecks?: boolean }
+    ) => Promise<BookScanProgress>;
+    pauseBookScan: (bookId: string) => Promise<BookScanProgress>;
+    resumeBookScan: (bookId: string) => Promise<BookScanProgress>;
+    cancelBookScan: (bookId: string) => Promise<BookScanProgress>;
+    getBookScanProgress: (bookId: string) => Promise<BookScanProgress>;
+    finishEntityReview: (bookId: string) => Promise<BookScanProgress>;
+    onScanProgress: (cb: (ev: BookScanProgress) => void) => () => void;
+    rebuildAnalysis: (bookId: string) => Promise<RebuildProgressEvent>;
+    cancelRebuildAnalysis: (bookId: string) => Promise<RebuildProgressEvent>;
+    resumeRebuildAnalysis: (bookId: string) => Promise<RebuildProgressEvent>;
+    getRebuildProgress: (bookId: string) => Promise<RebuildProgressEvent>;
+    onRebuildProgress: (cb: (ev: RebuildProgressEvent) => void) => () => void;
     flushChapterSummary: (bookId: string, chapterNumber: number) => Promise<{ ok: boolean }>;
     getStatus: (bookId: string) => Promise<JobQueueSnapshot>;
     onStatusChanged: (cb: (snapshot: JobQueueSnapshot) => void) => () => void;
@@ -847,6 +1210,11 @@ export interface ElectronAPI {
   };
   entities: {
     getSuggested: (bookId: string) => Promise<SuggestedEntity[]>;
+    getReviewBundle: (bookId: string) => Promise<EntityReviewBundle>;
+    bulkResolveSuggested: (
+      bookId: string,
+      input: BulkEntityReviewInput
+    ) => Promise<EntityReviewBundle>;
     confirmSuggested: (bookId: string, entityId: string) => Promise<SuggestedEntity[]>;
     mergeSuggested: (
       bookId: string,
@@ -876,6 +1244,7 @@ export interface ElectronAPI {
   };
   canon: {
     getIssues: (bookId: string) => Promise<CanonConflict[]>;
+    getPrecisionFeedback: (bookId: string) => Promise<BookPrecisionFeedback>;
     updateState: (payload: {
       bookId?: string;
       entityId: string;
@@ -888,11 +1257,34 @@ export interface ElectronAPI {
     resolveConflict: (payload: {
       bookId?: string;
       conflictId: string;
-      resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
-    }) => Promise<{ ok: boolean; issues?: CanonConflict[] }>;
+      resolution: ConflictResolutionAction;
+    }) => Promise<{
+      ok: boolean;
+      issues?: CanonConflict[];
+      precisionFeedback?: BookPrecisionFeedback;
+    }>;
     onIssuesChanged: (
       cb: (payload: { bookId: string; issues: CanonConflict[] }) => void
     ) => () => void;
+  };
+  series: {
+    list: () => Promise<SeriesRecord[]>;
+    create: (input: {
+      name: string;
+      description?: string;
+      bookIds?: string[];
+    }) => Promise<SeriesRecord>;
+    update: (
+      seriesId: string,
+      patch: { name?: string; description?: string; bookIds?: string[] }
+    ) => Promise<SeriesRecord | null>;
+    delete: (seriesId: string) => Promise<{ ok: boolean }>;
+    assignBook: (
+      bookId: string,
+      seriesId: string | null,
+      order?: number
+    ) => Promise<LibraryIndex>;
+    getSharedCanon: (seriesId: string) => Promise<SeriesSharedCanon | null>;
   };
   timeline: {
     queryEvents: (
@@ -965,6 +1357,9 @@ export interface ElectronAPI {
   };
   worker: {
     onStatus: (cb: (status: WorkerStatusEvent) => void) => () => void;
+  };
+  diagnostics: {
+    getReport: (bookId?: string | null) => Promise<DiagnosticsReport>;
   };
   ai: {
     askLore: (query: string, scope: LoreQueryScope) => Promise<LoreQAEntry | null>;

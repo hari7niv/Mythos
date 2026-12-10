@@ -32,7 +32,8 @@ describe('Paragraph Change Detection & Persistent JobQueue', () => {
     sceneId = Object.keys(book.scenes)[0];
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await repo.flushPendingBackups();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -387,6 +388,68 @@ describe('Paragraph Change Detection & Persistent JobQueue', () => {
       } finally {
         db2.close();
       }
+    } finally {
+      queue.dispose();
+    }
+  });
+
+  it('enqueues paragraphs already written by saveScene when analyzed_hash is null and guards missing scene FK', async () => {
+    const book = repo.openBook(bookId)!;
+    const baseScene = book.scenes[sceneId];
+
+    // Missing scene row before saveBook lands must not throw FK error
+    const missingSave = repo.saveScene(
+      {
+        ...baseScene,
+        id: 'scene-not-yet-persisted',
+        contentHtml: '<p data-pid="p_race">Typed early.</p>',
+      },
+      bookId
+    );
+    expect(missingSave.ok).toBe(false);
+
+    // saveScene writes paragraph with analyzed_hash = null and status = 'pending'
+    const firstSave = repo.saveScene(
+      {
+        ...baseScene,
+        contentHtml: '<p data-pid="p_typed">Elena opened her green eyes.</p>',
+        wordCount: 5,
+      },
+      bookId
+    );
+    expect(firstSave.ok).toBe(true);
+
+    const processed: string[] = [];
+    const queue = new JobQueue({
+      repo,
+      analyzeHandler: ({ db, payload }) => {
+        processed.push(payload.paragraphId);
+        testStubAnalyzer({ db, bookId, jobId: '', payload });
+      },
+    });
+    try {
+      queue.syncParagraphs({
+        bookId,
+        sceneId,
+        activePid: 'p_typed',
+        paragraphs: [
+          { pid: 'p_typed', idx: 1, text: 'Elena opened her green eyes.' },
+        ],
+      });
+      await queue.waitUntilIdle(bookId);
+      expect(processed).toEqual(['p_typed']);
+
+      // Re-syncing identical analyzed text must not re-enqueue
+      queue.syncParagraphs({
+        bookId,
+        sceneId,
+        activePid: 'p_typed',
+        paragraphs: [
+          { pid: 'p_typed', idx: 1, text: 'Elena opened her green eyes.' },
+        ],
+      });
+      await queue.waitUntilIdle(bookId);
+      expect(processed).toEqual(['p_typed']);
     } finally {
       queue.dispose();
     }

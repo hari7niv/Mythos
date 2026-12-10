@@ -1,7 +1,13 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
+const fs_1 = __importDefault(require("fs"));
 const worker_threads_1 = require("worker_threads");
 const db_1 = require("./db");
+const logger_1 = require("./logging/logger");
+const importExport_1 = require("./importExport");
 const askStory_1 = require("./pipeline/askStory");
 const providers_1 = require("./providers");
 const jobQueue_1 = require("./queue/jobQueue");
@@ -11,8 +17,11 @@ if (!port) {
     throw new Error('Backend worker must be started inside a worker thread.');
 }
 const userDataPath = worker_threads_1.workerData.userDataPath;
+const logger = new logger_1.StructuredLogger(userDataPath);
 const repo = new db_1.SqliteBookRepository(userDataPath);
 const modelsStore = new providers_1.ModelsConfigStore(userDataPath);
+(0, providers_1.setGlobalNetworkBlocked)(modelsStore.readConfig().blockAllNetwork);
+logger.info('worker', 'startup', { pid: process.pid });
 const languageTool = new writing_1.LocalLanguageToolManager({ userDataPath });
 let secretsMap = {};
 let keychainAvailableFlag = true;
@@ -89,6 +98,26 @@ const jobQueue = new jobQueue_1.JobQueue({
         };
         port.postMessage(ev);
     },
+    onRebuildProgress: (payload) => {
+        const ev = {
+            type: 'event',
+            channel: 'jobs:rebuildProgress',
+            payload,
+        };
+        port.postMessage(ev);
+    },
+    onScanProgress: (payload) => {
+        const ev = {
+            type: 'event',
+            channel: 'jobs:scanProgress',
+            payload,
+        };
+        port.postMessage(ev);
+    },
+    onMeasuredTokensPerSec: (tps) => {
+        modelsStore.recordMeasuredTokensPerSec(tps);
+    },
+    logger,
     languageTool,
     getSpellGrammarSettings: () => repo.getSettings().spellGrammar ?? {
         dictionaryLocale: 'en-US',
@@ -121,7 +150,7 @@ async function dispatch(method, args) {
         case 'createBook':
             return repo.createBook(args[0]);
         case 'openBook': {
-            const book = repo.openBook(args[0]);
+            const book = await repo.openBookWithBackup(args[0]);
             if (book) {
                 jobQueue.resumeBookQueue(book.id);
             }
@@ -137,8 +166,69 @@ async function dispatch(method, args) {
             return repo.deleteBook(args[0]);
         case 'duplicateBook':
             return repo.duplicateBook(args[0]);
-        case 'exportBook':
-            return repo.exportBook(args[0], args[1]);
+        case 'exportBook': {
+            const bookId = args[0];
+            const format = args[1];
+            if (format === 'docx') {
+                return repo.exportBookDocx(bookId);
+            }
+            if (format === 'mythos') {
+                return repo.exportBookMythos(bookId);
+            }
+            return repo.exportBook(bookId, format);
+        }
+        case 'libraryCheckBookIntegrity':
+            return repo.checkBookIntegrity(args[0]);
+        case 'libraryListBackups':
+            return repo.listBackups(args[0]);
+        case 'libraryCreateBackup':
+            return repo.createBackup(args[0]);
+        case 'libraryRestoreBackup':
+            return repo.restoreBackup(args[0], args[1]);
+        case 'libraryImportBookPackage':
+            return repo.importBookPackage(args[0]);
+        case 'libraryParseManuscriptFile': {
+            const filePath = args[0];
+            const jobId = args[1] || '';
+            return (0, importExport_1.parseManuscriptFileToPreview)({
+                filePath,
+                jobId,
+                onProgress: (ev) => {
+                    port?.postMessage({
+                        type: 'event',
+                        channel: 'library:importProgress',
+                        payload: ev,
+                    });
+                },
+            });
+        }
+        case 'libraryParseManuscriptText': {
+            const input = args[0];
+            return (0, importExport_1.parseManuscriptTextToPreview)({
+                kind: input.kind,
+                title: input.title,
+                text: input.text,
+                jobId: input.jobId || '',
+                onProgress: (ev) => {
+                    port?.postMessage({
+                        type: 'event',
+                        channel: 'library:importProgress',
+                        payload: ev,
+                    });
+                },
+            });
+        }
+        case 'libraryCommitImportedBook': {
+            const input = args[0];
+            const jobId = args[1] || '';
+            return repo.commitImportedBook(input, jobId, (ev) => {
+                port?.postMessage({
+                    type: 'event',
+                    channel: 'library:importProgress',
+                    payload: ev,
+                });
+            });
+        }
         case 'seedSampleBook':
             return repo.seedSampleBook();
         case 'getSettings':
@@ -187,6 +277,18 @@ async function dispatch(method, args) {
             const config = modelsStore.setLocalOnly(Boolean(args[0]));
             void jobQueue.probeAndResumePausedBooks();
             return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+        }
+        case 'modelsSetBlockAllNetwork': {
+            const blocked = Boolean(args[0]);
+            const config = modelsStore.setBlockAllNetwork(blocked);
+            (0, providers_1.setGlobalNetworkBlocked)(config.blockAllNetwork);
+            if (!blocked) {
+                void jobQueue.probeAndResumePausedBooks();
+            }
+            return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+        }
+        case 'modelsGetPrivacyReport': {
+            return modelsStore.buildPrivacyReport();
         }
         case 'modelsSetTrustedLanHosts': {
             const hosts = Array.isArray(args[0]) ? args[0] : [];
@@ -247,11 +349,17 @@ async function dispatch(method, args) {
             const model = args[1];
             const cfg = modelsStore.readConfig();
             const provider = buildProvider(providerId);
-            return (0, providers_1.runSampleExtractionTest)({
+            const res = await (0, providers_1.runSampleExtractionTest)({
                 provider,
                 model,
                 roleConfig: cfg.roles.extraction,
             });
+            if (res.ok &&
+                typeof res.tokensPerSec === 'number' &&
+                res.tokensPerSec > 0) {
+                modelsStore.recordMeasuredTokensPerSec(res.tokensPerSec);
+            }
+            return res;
         }
         case 'modelsCheckActiveHealth': {
             const cfg = modelsStore.readConfig();
@@ -323,6 +431,30 @@ async function dispatch(method, args) {
             return jobQueue.rescanChapter(args[0], args[1]);
         case 'jobsRescanBook':
             return jobQueue.rescanBook(args[0]);
+        case 'jobsRebuildAnalysis':
+            return jobQueue.startRebuildAnalysis(args[0]);
+        case 'jobsCancelRebuildAnalysis':
+            return jobQueue.cancelRebuildAnalysis(args[0]);
+        case 'jobsResumeRebuildAnalysis':
+            return jobQueue.resumeRebuildAnalysis(args[0]);
+        case 'jobsGetRebuildProgress':
+            return jobQueue.getRebuildProgress(args[0]);
+        case 'jobsGetBookScanEstimate': {
+            const cfg = modelsStore.readConfig();
+            return repo.getBookScanEstimate(args[0], cfg.measuredTokensPerSec ?? null);
+        }
+        case 'jobsStartBookScan':
+            return jobQueue.startBookScan(args[0], args[1], args[2]);
+        case 'jobsPauseBookScan':
+            return jobQueue.pauseBookScan(args[0]);
+        case 'jobsResumeBookScan':
+            return jobQueue.resumeBookScan(args[0]);
+        case 'jobsCancelBookScan':
+            return jobQueue.cancelBookScan(args[0]);
+        case 'jobsGetBookScanProgress':
+            return jobQueue.getBookScanProgress(args[0]);
+        case 'jobsFinishEntityReview':
+            return jobQueue.finishEntityReview(args[0]);
         case 'jobsGetStatus':
             return jobQueue.getStatusSnapshot(args[0]);
         case 'storyTimePlaceScene':
@@ -333,6 +465,10 @@ async function dispatch(method, args) {
             return repo.getStateAt(args[0], args[1], args[2]);
         case 'entitiesGetSuggested':
             return repo.getSuggestedEntities(args[0]);
+        case 'entitiesGetReviewBundle':
+            return repo.getEntityReviewBundle(args[0]);
+        case 'entitiesBulkResolveSuggested':
+            return repo.bulkResolveSuggestedEntities(args[0], args[1]);
         case 'entitiesConfirmSuggested':
             return repo.confirmSuggestedEntity(args[0], args[1]);
         case 'entitiesMergeSuggested':
@@ -355,6 +491,8 @@ async function dispatch(method, args) {
         }
         case 'canonGetIssues':
             return repo.getIssues(args[0]);
+        case 'canonGetPrecisionFeedback':
+            return repo.getPrecisionFeedback(args[0]);
         case 'canonUpdateState': {
             const payload = args[0];
             if (!payload.bookId)
@@ -375,8 +513,21 @@ async function dispatch(method, args) {
             if (!payload.bookId)
                 return { ok: true };
             const issues = repo.resolveConflict(payload.bookId, payload.conflictId, payload.resolution);
-            return { ok: true, issues };
+            const precisionFeedback = repo.getPrecisionFeedback(payload.bookId);
+            return { ok: true, issues, precisionFeedback };
         }
+        case 'seriesList':
+            return repo.listSeries();
+        case 'seriesCreate':
+            return repo.createSeries(args[0]);
+        case 'seriesUpdate':
+            return repo.updateSeries(args[0], args[1]);
+        case 'seriesDelete':
+            return { ok: repo.deleteSeries(args[0]) };
+        case 'seriesAssignBook':
+            return repo.assignBookToSeries(args[0], args[1] ?? null, args[2]);
+        case 'seriesGetSharedCanon':
+            return repo.getSeriesSharedCanon(args[0]);
         case 'timelineQueryEvents':
             return repo.queryTimelineEvents(args[0], args[1]);
         case 'timelineAddManualEvent':
@@ -555,6 +706,126 @@ async function dispatch(method, args) {
             };
             return languageTool.ensureStatus(spellSettings);
         }
+        case 'diagnosticsGetReport': {
+            const targetBookId = typeof args[0] === 'string' && args[0].trim() ? args[0].trim() : null;
+            const cfg = modelsStore.readConfig();
+            const pub = modelsStore.toPublicState(cfg, secretsMap, keychainAvailableFlag);
+            const privacy = modelsStore.buildPrivacyReport(cfg);
+            const providerChecks = await Promise.all(pub.providers.map(async (p) => {
+                if (!p.enabled) {
+                    return {
+                        ...p,
+                        health: {
+                            ok: false,
+                            providerId: p.id,
+                            latencyMs: 0,
+                            error: 'Provider is disabled.',
+                            checkedAt: new Date().toISOString(),
+                        },
+                    };
+                }
+                try {
+                    const inst = buildProvider(p.id);
+                    const h = await inst.health();
+                    return { ...p, health: h };
+                }
+                catch (err) {
+                    return {
+                        ...p,
+                        health: {
+                            ok: false,
+                            providerId: p.id,
+                            latencyMs: 0,
+                            error: err instanceof Error ? err.message : String(err),
+                            checkedAt: new Date().toISOString(),
+                        },
+                    };
+                }
+            }));
+            const booksList = repo.listBooks().books;
+            let totalLibraryBytes = 0;
+            for (const b of booksList) {
+                try {
+                    const fp = repo.bookFilePath(b.id);
+                    if (fs_1.default.existsSync(fp)) {
+                        totalLibraryBytes += fs_1.default.statSync(fp).size;
+                    }
+                }
+                catch {
+                    // Ignore unreadable size
+                }
+            }
+            const activeId = targetBookId || booksList[0]?.id || null;
+            const queueSnap = activeId
+                ? jobQueue.getStatusSnapshot(activeId)
+                : {
+                    bookId: null,
+                    pendingCount: 0,
+                    runningCount: 0,
+                    failedCount: 0,
+                    pausedReason: null,
+                    pausedMessage: null,
+                };
+            let sizeBytes = null;
+            let filePath = null;
+            let integrityOk = null;
+            let quickCheckResult = null;
+            let schemaVersion = null;
+            if (activeId) {
+                filePath = repo.bookFilePath(activeId);
+                if (fs_1.default.existsSync(filePath)) {
+                    try {
+                        sizeBytes = fs_1.default.statSync(filePath).size;
+                    }
+                    catch {
+                        sizeBytes = null;
+                    }
+                    const integ = (0, db_1.checkBookIntegrityOnDisk)(filePath);
+                    integrityOk = integ.ok;
+                    quickCheckResult = integ.quickCheckResult;
+                    schemaVersion = integ.schemaVersion;
+                }
+            }
+            const report = {
+                generatedAt: new Date().toISOString(),
+                appVersion: '0.1.0',
+                platform: process.platform,
+                nodeVersion: process.version,
+                workerState: {
+                    alive: true,
+                    totalRestarts: 0,
+                    consecutiveAttempts: 0,
+                    lastRestartAt: null,
+                    lastRestartReason: null,
+                },
+                privacy,
+                providers: providerChecks,
+                roles: pub.roles,
+                structuredOutputWarnings: pub.structuredOutputWarnings || {},
+                queueState: {
+                    bookId: activeId,
+                    pendingCount: queueSnap.pendingCount,
+                    runningCount: queueSnap.runningCount,
+                    failedCount: queueSnap.failedCount,
+                    pausedReason: queueSnap.pausedReason ?? null,
+                    pausedMessage: queueSnap.pausedMessage ?? null,
+                },
+                database: {
+                    bookId: activeId,
+                    filePath,
+                    sizeBytes,
+                    totalLibraryBytes,
+                    bookCount: booksList.length,
+                    integrityOk,
+                    quickCheckResult,
+                    schemaVersion,
+                    expectedVersion: db_1.LATEST_SCHEMA_VERSION,
+                },
+                logFilePath: logger.getLogFilePath(),
+                recentErrors: logger.getRecentErrors(50),
+            };
+            return report;
+        }
         case 'jobsResumeBooks': {
             const bookIds = Array.isArray(args[0]) ? args[0] : [];
             for (const id of bookIds) {
@@ -564,6 +835,7 @@ async function dispatch(method, args) {
         }
         case 'shutdown': {
             jobQueue.dispose();
+            await repo.flushPendingBackups().catch(() => { });
             await languageTool.stop();
             try {
                 const index = repo.listBooks();
@@ -604,6 +876,9 @@ port.on('message', async (req) => {
         port.postMessage(res);
     }
     catch (err) {
+        logger.error('worker', `rpc_failed:${String(req.method)}`, err, {
+            method: req.method,
+        });
         const res = {
             type: 'response',
             id: req.id,

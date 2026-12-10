@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.normalizeTrustedHostEntry = exports.isTrustedLanHostUrl = exports.isLocalhostUrl = exports.getHostFromUrl = exports.fetchWithTimeout = exports.assertEndpointAllowed = exports.LocalOnlyBlockedError = exports.createProviderInstance = exports.ModelsConfigStore = exports.OpenAICompatibleProvider = exports.testRoleAssignment = exports.runSampleExtractionTest = exports.recommendExtractionModel = exports.recommendEmbeddingModel = exports.detectLocalProviders = exports.SAMPLE_ONBOARDING_PARAGRAPH = exports.DEFAULT_OLLAMA_LOOPBACK_URL = exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = exports.OllamaProvider = exports.zodToCleanJsonSchema = exports.stripThinkingBlocks = exports.repairAndParseJson = exports.generateValidatedJSON = exports.createStreamThinkFilter = exports.withTransientRetry = exports.classifyProviderError = exports.ProviderClassifiedError = exports.withProviderConcurrencyLock = exports.AnthropicProvider = void 0;
+exports.setGlobalNetworkBlocked = exports.normalizeTrustedHostEntry = exports.isTrustedLanHostUrl = exports.isLocalhostUrl = exports.isGlobalNetworkBlocked = exports.getHostFromUrl = exports.fetchWithTimeout = exports.assertEndpointAllowed = exports.NetworkBlockedError = exports.LocalOnlyBlockedError = exports.createProviderInstance = exports.ModelsConfigStore = exports.OpenAICompatibleProvider = exports.testRoleAssignment = exports.runSampleExtractionTest = exports.recommendExtractionModel = exports.recommendEmbeddingModel = exports.detectLocalProviders = exports.SAMPLE_ONBOARDING_PARAGRAPH = exports.DEFAULT_OLLAMA_LOOPBACK_URL = exports.DEFAULT_LMSTUDIO_LOOPBACK_URL = exports.OllamaProvider = exports.zodToCleanJsonSchema = exports.stripThinkingBlocks = exports.repairAndParseJson = exports.generateValidatedJSON = exports.createStreamThinkFilter = exports.withTransientRetry = exports.classifyProviderError = exports.ProviderClassifiedError = exports.withProviderConcurrencyLock = exports.AnthropicProvider = void 0;
 var anthropic_1 = require("./anthropic");
 Object.defineProperty(exports, "AnthropicProvider", { enumerable: true, get: function () { return anthropic_1.AnthropicProvider; } });
 var concurrency_1 = require("./concurrency");
@@ -33,9 +33,12 @@ Object.defineProperty(exports, "ModelsConfigStore", { enumerable: true, get: fun
 Object.defineProperty(exports, "createProviderInstance", { enumerable: true, get: function () { return registry_1.createProviderInstance; } });
 var types_1 = require("./types");
 Object.defineProperty(exports, "LocalOnlyBlockedError", { enumerable: true, get: function () { return types_1.LocalOnlyBlockedError; } });
+Object.defineProperty(exports, "NetworkBlockedError", { enumerable: true, get: function () { return types_1.NetworkBlockedError; } });
 Object.defineProperty(exports, "assertEndpointAllowed", { enumerable: true, get: function () { return types_1.assertEndpointAllowed; } });
 Object.defineProperty(exports, "fetchWithTimeout", { enumerable: true, get: function () { return types_1.fetchWithTimeout; } });
 Object.defineProperty(exports, "getHostFromUrl", { enumerable: true, get: function () { return types_1.getHostFromUrl; } });
+Object.defineProperty(exports, "isGlobalNetworkBlocked", { enumerable: true, get: function () { return types_1.isGlobalNetworkBlocked; } });
 Object.defineProperty(exports, "isLocalhostUrl", { enumerable: true, get: function () { return types_1.isLocalhostUrl; } });
 Object.defineProperty(exports, "isTrustedLanHostUrl", { enumerable: true, get: function () { return types_1.isTrustedLanHostUrl; } });
 Object.defineProperty(exports, "normalizeTrustedHostEntry", { enumerable: true, get: function () { return types_1.normalizeTrustedHostEntry; } });
+Object.defineProperty(exports, "setGlobalNetworkBlocked", { enumerable: true, get: function () { return types_1.setGlobalNetworkBlocked; } });

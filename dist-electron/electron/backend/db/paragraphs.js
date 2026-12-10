@@ -180,18 +180,22 @@ function diffAndSyncSceneParagraphs(db, sceneId, incoming) {
     for (const item of incoming) {
         const textHash = hashParagraphText(item.text);
         const prev = existingById.get(item.pid);
-        const isChanged = !prev || prev.text_hash !== textHash;
+        const textChanged = !prev || prev.text_hash !== textHash;
+        // Also enqueue if `saveScene`/`saveBook` already persisted the text with analyzed_hash = null.
+        const needsAnalysis = textChanged || (prev.analyzed_hash !== textHash && prev.status !== 'failed');
         upsertStmt.run({
             id: item.pid,
             scene_id: sceneId,
             idx: item.idx,
             text: item.text,
             text_hash: textHash,
-            analyzed_hash: isChanged ? prev?.analyzed_hash ?? null : prev.analyzed_hash,
-            status: isChanged ? 'pending' : prev.status,
+            analyzed_hash: textChanged ? prev?.analyzed_hash ?? null : prev.analyzed_hash,
+            status: textChanged ? 'pending' : prev.status,
         });
-        if (isChanged) {
+        if (textChanged) {
             (0, issues_1.autoCloseVanishedIssuesForParagraph)(db, item.pid, [], [], item.text);
+        }
+        if (needsAnalysis) {
             changed.push({ pid: item.pid, idx: item.idx, textHash });
         }
     }

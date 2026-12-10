@@ -67,6 +67,25 @@ export class LocalOnlyBlockedError extends Error {
   }
 }
 
+export class NetworkBlockedError extends Error {
+  constructor() {
+    super(
+      'All network requests are disabled ("Block all network" is enabled in Privacy settings).'
+    );
+    this.name = 'NetworkBlockedError';
+  }
+}
+
+let globalNetworkBlocked = false;
+
+export function setGlobalNetworkBlocked(blocked: boolean): void {
+  globalNetworkBlocked = Boolean(blocked);
+}
+
+export function isGlobalNetworkBlocked(): boolean {
+  return globalNetworkBlocked;
+}
+
 export function isLocalhostUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -121,6 +140,9 @@ export function assertEndpointAllowed(
   localOnly: boolean,
   trustedLanHosts: string[] = []
 ): void {
+  if (globalNetworkBlocked) {
+    throw new NetworkBlockedError();
+  }
   if (
     localOnly &&
     !isLocalhostUrl(baseUrl) &&

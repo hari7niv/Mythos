@@ -30,7 +30,8 @@ const testStubAnalyzer = ({ db, payload }) => {
         bookId = book.id;
         sceneId = Object.keys(book.scenes)[0];
     });
-    (0, vitest_1.afterEach)(() => {
+    (0, vitest_1.afterEach)(async () => {
+        await repo.flushPendingBackups();
         fs_1.default.rmSync(tmpDir, { recursive: true, force: true });
     });
     (0, vitest_1.it)('only enqueues changed paragraphs, prioritizes activePid, and marks analyzed_hash', async () => {
@@ -330,6 +331,58 @@ const testStubAnalyzer = ({ db, payload }) => {
             finally {
                 db2.close();
             }
+        }
+        finally {
+            queue.dispose();
+        }
+    });
+    (0, vitest_1.it)('enqueues paragraphs already written by saveScene when analyzed_hash is null and guards missing scene FK', async () => {
+        const book = repo.openBook(bookId);
+        const baseScene = book.scenes[sceneId];
+        // Missing scene row before saveBook lands must not throw FK error
+        const missingSave = repo.saveScene({
+            ...baseScene,
+            id: 'scene-not-yet-persisted',
+            contentHtml: '<p data-pid="p_race">Typed early.</p>',
+        }, bookId);
+        (0, vitest_1.expect)(missingSave.ok).toBe(false);
+        // saveScene writes paragraph with analyzed_hash = null and status = 'pending'
+        const firstSave = repo.saveScene({
+            ...baseScene,
+            contentHtml: '<p data-pid="p_typed">Elena opened her green eyes.</p>',
+            wordCount: 5,
+        }, bookId);
+        (0, vitest_1.expect)(firstSave.ok).toBe(true);
+        const processed = [];
+        const queue = new jobQueue_1.JobQueue({
+            repo,
+            analyzeHandler: ({ db, payload }) => {
+                processed.push(payload.paragraphId);
+                testStubAnalyzer({ db, bookId, jobId: '', payload });
+            },
+        });
+        try {
+            queue.syncParagraphs({
+                bookId,
+                sceneId,
+                activePid: 'p_typed',
+                paragraphs: [
+                    { pid: 'p_typed', idx: 1, text: 'Elena opened her green eyes.' },
+                ],
+            });
+            await queue.waitUntilIdle(bookId);
+            (0, vitest_1.expect)(processed).toEqual(['p_typed']);
+            // Re-syncing identical analyzed text must not re-enqueue
+            queue.syncParagraphs({
+                bookId,
+                sceneId,
+                activePid: 'p_typed',
+                paragraphs: [
+                    { pid: 'p_typed', idx: 1, text: 'Elena opened her green eyes.' },
+                ],
+            });
+            await queue.waitUntilIdle(bookId);
+            (0, vitest_1.expect)(processed).toEqual(['p_typed']);
         }
         finally {
             queue.dispose();

@@ -1,14 +1,19 @@
 import { SAMPLE_PROJECT } from '@/data/sampleManuscript';
 import type {
   BinderNode,
+  BookBackupInfo,
+  BookIntegrityReport,
   BookMeta,
   BookRecord,
+  CommitImportInput,
   CoverVariant,
   CreateBookInput,
   ExportBookResult,
   ExportFormat,
   GlobalSettings,
+  ImportProgressEvent,
   LibraryIndex,
+  ManuscriptImportPreview,
   SceneItem,
 } from '@/types/studio';
 
@@ -296,6 +301,103 @@ class MemoryBookStorage {
     return JSON.parse(JSON.stringify(sample)) as BookRecord;
   }
 
+  async parseManuscriptText(input: {
+    kind: 'md' | 'txt' | 'paste';
+    title?: string;
+    text: string;
+  }): Promise<ManuscriptImportPreview> {
+    const paragraphs = input.text
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const contentHtml =
+      paragraphs.map((p) => `<p>${p.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`).join('') ||
+      '<p></p>';
+    const wordCount = paragraphs.join(' ').split(/\s+/).filter(Boolean).length;
+    return {
+      sourceKind: input.kind,
+      sourceName: input.title?.trim() || 'Pasted manuscript',
+      suggestedTitle: input.title?.trim() || 'Imported Manuscript',
+      chapters: [
+        {
+          id: `imp-ch-${Date.now()}`,
+          title: 'Chapter 1',
+          chapterNumber: 1,
+          breakReason: 'single-chapter',
+          scenes: [
+            {
+              id: `imp-sc-${Date.now()}`,
+              title: 'Scene 1',
+              contentHtml,
+              wordCount,
+              paragraphCount: paragraphs.length || 1,
+            },
+          ],
+          wordCount,
+          previewExcerpt: paragraphs[0]?.slice(0, 160) || '',
+        },
+      ],
+      totalWords: wordCount,
+      warnings: [],
+    };
+  }
+
+  async commitImportedBook(input: CommitImportInput): Promise<BookRecord> {
+    const created = await this.createBook({
+      title: input.title,
+      author: input.author,
+      genre: input.genre,
+      coverVariant: input.coverVariant,
+    });
+    const partId = created.binder[0]?.id || `part-${Date.now()}`;
+    const scenes: Record<string, SceneItem> = {};
+    let seq = 0;
+    let firstSceneId = '';
+    const chapterNodes: BinderNode[] = input.chapters.map((ch, cIdx) => {
+      const chId = `ch-${Date.now()}-${cIdx + 1}`;
+      const scNodes: BinderNode[] = ch.scenes.map((sc, sIdx) => {
+        const scId = `scene-${Date.now()}-${cIdx + 1}-${sIdx + 1}`;
+        if (!firstSceneId) firstSceneId = scId;
+        const plain = sc.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        scenes[scId] = {
+          id: scId,
+          parentId: chId,
+          type: 'scene',
+          title: sc.title || `Scene ${sIdx + 1}`,
+          chapterNumber: cIdx + 1,
+          sequenceIndex: seq++,
+          povCharacterId: '',
+          dateline: '',
+          beatSummary: '',
+          locationId: '',
+          castIds: [],
+          contentHtml: sc.contentHtml || '<p></p>',
+          wordCount: plain ? plain.split(' ').length : 0,
+          spellingIssues: [],
+        };
+        return { id: `b-${scId}`, title: scenes[scId].title, type: 'scene', sceneId: scId };
+      });
+      return {
+        id: chId,
+        title: ch.title || `Chapter ${cIdx + 1}`,
+        type: 'chapter',
+        chapterNumber: cIdx + 1,
+        isExpanded: cIdx < 3,
+        children: scNodes,
+      };
+    });
+    const updated: BookRecord = {
+      ...created,
+      totalChapters: Math.max(1, input.chapters.length),
+      activeSceneId: firstSceneId || created.activeSceneId,
+      binder: [{ id: partId, title: 'Part I', type: 'part', isExpanded: true, children: chapterNodes }],
+      scenes,
+    };
+    this.books.set(updated.id, updated);
+    this.lastOpenedBookId = updated.id;
+    return JSON.parse(JSON.stringify(updated)) as BookRecord;
+  }
+
   async getSettings(): Promise<GlobalSettings> {
     return this.settings;
   }
@@ -356,6 +458,93 @@ export const bookStorageBridge = {
       return window.electronAPI.library.exportBook(bookId, format);
     }
     return memoryFallback.exportBook(bookId, format);
+  },
+
+  async pickAndParseManuscript(opts?: {
+    jobId?: string;
+  }): Promise<{ canceled?: boolean; preview?: ManuscriptImportPreview; error?: string }> {
+    if (window.electronAPI?.library?.pickAndParseManuscript) {
+      return window.electronAPI.library.pickAndParseManuscript(opts);
+    }
+    return { error: 'File import requires the desktop Electron app. Use Paste manuscript text instead.' };
+  },
+
+  async parseManuscriptText(input: {
+    kind: 'md' | 'txt' | 'paste';
+    title?: string;
+    text: string;
+    jobId?: string;
+  }): Promise<ManuscriptImportPreview> {
+    if (window.electronAPI?.library?.parseManuscriptText) {
+      return window.electronAPI.library.parseManuscriptText(input);
+    }
+    return memoryFallback.parseManuscriptText(input);
+  },
+
+  async commitImportedBook(
+    input: CommitImportInput,
+    jobId?: string
+  ): Promise<BookRecord> {
+    if (window.electronAPI?.library?.commitImportedBook) {
+      return window.electronAPI.library.commitImportedBook(input, jobId);
+    }
+    return memoryFallback.commitImportedBook(input);
+  },
+
+  onImportProgress(cb: (ev: ImportProgressEvent) => void): () => void {
+    if (window.electronAPI?.library?.onImportProgress) {
+      return window.electronAPI.library.onImportProgress(cb);
+    }
+    return () => {};
+  },
+
+  async checkBookIntegrity(bookId: string): Promise<BookIntegrityReport> {
+    if (window.electronAPI?.library?.checkBookIntegrity) {
+      return window.electronAPI.library.checkBookIntegrity(bookId);
+    }
+    return {
+      ok: true,
+      bookId,
+      quickCheckResult: 'ok',
+      schemaVersion: 6,
+      expectedVersion: 6,
+      backups: [],
+    };
+  },
+
+  async listBackups(bookId: string): Promise<BookBackupInfo[]> {
+    if (window.electronAPI?.library?.listBackups) {
+      return window.electronAPI.library.listBackups(bookId);
+    }
+    return [];
+  },
+
+  async createBackup(bookId: string): Promise<BookBackupInfo | null> {
+    if (window.electronAPI?.library?.createBackup) {
+      return window.electronAPI.library.createBackup(bookId);
+    }
+    return null;
+  },
+
+  async restoreBackup(
+    bookId: string,
+    filename: string
+  ): Promise<BookRecord | null> {
+    if (window.electronAPI?.library?.restoreBackup) {
+      return window.electronAPI.library.restoreBackup(bookId, filename);
+    }
+    return null;
+  },
+
+  async pickAndImportBookPackage(): Promise<{
+    canceled?: boolean;
+    book?: BookRecord;
+    error?: string;
+  }> {
+    if (window.electronAPI?.library?.pickAndImportBookPackage) {
+      return window.electronAPI.library.pickAndImportBookPackage();
+    }
+    return { error: 'Importing .mythos packages requires the desktop Electron app.' };
   },
 
   async seedSampleBook(): Promise<BookRecord> {

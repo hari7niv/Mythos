@@ -99,16 +99,21 @@ export async function runContradictionDetectionPipeline(params: {
   verificationModel?: string;
   confidenceThreshold?: number;
   registry?: AttributeRegistryConfig;
+  crossBookCandidates?: ContradictionCandidate[];
   signal?: AbortSignal;
 }): Promise<ContradictionPipelineResult> {
   const { db } = params;
   const threshold = params.confidenceThreshold ?? 0.8;
   const registry = params.registry || DEFAULT_ATTRIBUTE_REGISTRY;
 
-  const candidates = generateContradictionCandidates(db, {
+  const intraBookCandidates = generateContradictionCandidates(db, {
     registry,
     skipExistingDecisions: true,
   });
+  const candidates =
+    params.crossBookCandidates && params.crossBookCandidates.length > 0
+      ? [...intraBookCandidates, ...params.crossBookCandidates]
+      : intraBookCandidates;
 
   const activeSignatureSet = new Set(candidates.map((c) => c.signature));
 
@@ -255,6 +260,9 @@ export async function runContradictionDetectionPipeline(params: {
           conflictingText: candidate.evidenceB,
           proposedValue: candidate.valueB,
           status: 'contradiction',
+          dbStatus: 'open',
+          ruleTriggered: candidate.kind,
+          ruleExplanation: candidate.deterministicReason,
           note: result.explanation,
           suggestedFix: result.suggested_fix ?? undefined,
           confidence: result.confidence,
@@ -264,12 +272,15 @@ export async function runContradictionDetectionPipeline(params: {
           evidenceA: candidate.evidenceA,
           sceneAId: candidate.sceneAId,
           paragraphAIndex: candidate.paragraphAIdx,
+          sourceBookId: candidate.sourceBookId ?? null,
+          sourceBookTitle: candidate.sourceBookTitle ?? null,
+          sourceBookOrder: candidate.sourceBookOrder ?? null,
         };
 
         upsertIssueStmt.run({
           id: issueId,
           kind: candidate.kind,
-          fact_a_id: candidate.factAId,
+          fact_a_id: candidate.sourceBookId ? null : candidate.factAId,
           fact_b_id: candidate.factBId,
           status: 'open',
           confidence: result.confidence,

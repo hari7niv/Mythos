@@ -1,15 +1,24 @@
+import fs from 'fs';
 import { parentPort, workerData } from 'worker_threads';
 import type {
   AskStoryStreamChunk,
   AttributeRegistryConfig,
+  BookScanProgress,
+  BulkEntityReviewInput,
   CanonConflict,
+  CommitImportInput,
+  ConflictResolutionAction,
+  DiagnosticsReport,
+  ImportProgressEvent,
   JobQueueSnapshot,
   LoreQueryScope,
   ModelRole,
   OllamaPullProgress,
   ProjectDeltaPayload,
   ProviderConfigInput,
+  RebuildProgressEvent,
   RoleAssignment,
+  ScanMode,
   SceneTimeMode,
   SceneTimeSuggestion,
   SpellGrammarSettings,
@@ -21,7 +30,17 @@ import type {
   TimelineOrderMode,
   UpsertFactInput,
 } from '../../src/types/studio';
-import { SqliteBookRepository, openBookDatabase } from './db';
+import {
+  LATEST_SCHEMA_VERSION,
+  SqliteBookRepository,
+  checkBookIntegrityOnDisk,
+  openBookDatabase,
+} from './db';
+import { StructuredLogger } from './logging/logger';
+import {
+  parseManuscriptFileToPreview,
+  parseManuscriptTextToPreview,
+} from './importExport';
 import { answerAskStory } from './pipeline/askStory';
 import {
   ModelsConfigStore,
@@ -29,6 +48,7 @@ import {
   createProviderInstance,
   detectLocalProviders,
   runSampleExtractionTest,
+  setGlobalNetworkBlocked,
   testRoleAssignment,
 } from './providers';
 import { JobQueue } from './queue/jobQueue';
@@ -51,6 +71,14 @@ export type WorkerMethod =
   | 'deleteBook'
   | 'duplicateBook'
   | 'exportBook'
+  | 'libraryCheckBookIntegrity'
+  | 'libraryListBackups'
+  | 'libraryCreateBackup'
+  | 'libraryRestoreBackup'
+  | 'libraryImportBookPackage'
+  | 'libraryParseManuscriptFile'
+  | 'libraryParseManuscriptText'
+  | 'libraryCommitImportedBook'
   | 'seedSampleBook'
   | 'getSettings'
   | 'saveSettings'
@@ -60,6 +88,8 @@ export type WorkerMethod =
   | 'modelsSaveProvider'
   | 'modelsDeleteProvider'
   | 'modelsSetLocalOnly'
+  | 'modelsSetBlockAllNetwork'
+  | 'modelsGetPrivacyReport'
   | 'modelsSetTrustedLanHosts'
   | 'modelsSetOnboardingCompleted'
   | 'modelsAssignRole'
@@ -73,11 +103,24 @@ export type WorkerMethod =
   | 'jobsSyncParagraphs'
   | 'jobsRescanChapter'
   | 'jobsRescanBook'
+  | 'jobsRebuildAnalysis'
+  | 'jobsCancelRebuildAnalysis'
+  | 'jobsResumeRebuildAnalysis'
+  | 'jobsGetRebuildProgress'
+  | 'jobsGetBookScanEstimate'
+  | 'jobsStartBookScan'
+  | 'jobsPauseBookScan'
+  | 'jobsResumeBookScan'
+  | 'jobsCancelBookScan'
+  | 'jobsGetBookScanProgress'
+  | 'jobsFinishEntityReview'
   | 'jobsGetStatus'
   | 'storyTimePlaceScene'
   | 'storyTimeGetOrder'
   | 'storyTimeGetStateAt'
   | 'entitiesGetSuggested'
+  | 'entitiesGetReviewBundle'
+  | 'entitiesBulkResolveSuggested'
   | 'entitiesConfirmSuggested'
   | 'entitiesMergeSuggested'
   | 'entitiesIgnoreSuggested'
@@ -88,8 +131,15 @@ export type WorkerMethod =
   | 'factsGetEntityDossier'
   | 'factsUpsertFact'
   | 'canonGetIssues'
+  | 'canonGetPrecisionFeedback'
   | 'canonUpdateState'
   | 'canonResolveConflict'
+  | 'seriesList'
+  | 'seriesCreate'
+  | 'seriesUpdate'
+  | 'seriesDelete'
+  | 'seriesAssignBook'
+  | 'seriesGetSharedCanon'
   | 'timelineQueryEvents'
   | 'timelineAddManualEvent'
   | 'timelineUpdateEvent'
@@ -104,6 +154,7 @@ export type WorkerMethod =
   | 'writingGetBookDictionary'
   | 'writingRemoveFromDictionary'
   | 'writingGetLanguageToolStatus'
+  | 'diagnosticsGetReport'
   | 'jobsResumeBooks'
   | 'shutdown';
 
@@ -161,6 +212,21 @@ export type WorkerEvent =
       type: 'event';
       channel: 'writing:issuesChanged';
       payload: { bookId: string; sceneId: string; issues: SpellingIssue[] };
+    }
+  | {
+      type: 'event';
+      channel: 'library:importProgress';
+      payload: ImportProgressEvent;
+    }
+  | {
+      type: 'event';
+      channel: 'jobs:rebuildProgress';
+      payload: RebuildProgressEvent;
+    }
+  | {
+      type: 'event';
+      channel: 'jobs:scanProgress';
+      payload: BookScanProgress;
     };
 
 const port = parentPort;
@@ -169,8 +235,11 @@ if (!port) {
 }
 
 const userDataPath = (workerData as { userDataPath: string }).userDataPath;
+const logger = new StructuredLogger(userDataPath);
 const repo = new SqliteBookRepository(userDataPath);
 const modelsStore = new ModelsConfigStore(userDataPath);
+setGlobalNetworkBlocked(modelsStore.readConfig().blockAllNetwork);
+logger.info('worker', 'startup', { pid: process.pid });
 const languageTool = new LocalLanguageToolManager({ userDataPath });
 let secretsMap: Record<string, string> = {};
 let keychainAvailableFlag = true;
@@ -253,6 +322,26 @@ const jobQueue = new JobQueue({
     };
     port.postMessage(ev);
   },
+  onRebuildProgress: (payload) => {
+    const ev: WorkerEvent = {
+      type: 'event',
+      channel: 'jobs:rebuildProgress',
+      payload,
+    };
+    port.postMessage(ev);
+  },
+  onScanProgress: (payload) => {
+    const ev: WorkerEvent = {
+      type: 'event',
+      channel: 'jobs:scanProgress',
+      payload,
+    };
+    port.postMessage(ev);
+  },
+  onMeasuredTokensPerSec: (tps) => {
+    modelsStore.recordMeasuredTokensPerSec(tps);
+  },
+  logger,
   languageTool,
   getSpellGrammarSettings: () =>
     repo.getSettings().spellGrammar ?? {
@@ -295,7 +384,7 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
         args[0] as Parameters<SqliteBookRepository['createBook']>[0]
       );
     case 'openBook': {
-      const book = repo.openBook(args[0] as string);
+      const book = await repo.openBookWithBackup(args[0] as string);
       if (book) {
         jobQueue.resumeBookQueue(book.id);
       }
@@ -316,11 +405,74 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       return repo.deleteBook(args[0] as string);
     case 'duplicateBook':
       return repo.duplicateBook(args[0] as string);
-    case 'exportBook':
-      return repo.exportBook(
-        args[0] as string,
-        args[1] as Parameters<SqliteBookRepository['exportBook']>[1]
-      );
+    case 'exportBook': {
+      const bookId = args[0] as string;
+      const format = args[1] as Parameters<SqliteBookRepository['exportBook']>[1];
+      if (format === 'docx') {
+        return repo.exportBookDocx(bookId);
+      }
+      if (format === 'mythos') {
+        return repo.exportBookMythos(bookId);
+      }
+      return repo.exportBook(bookId, format);
+    }
+    case 'libraryCheckBookIntegrity':
+      return repo.checkBookIntegrity(args[0] as string);
+    case 'libraryListBackups':
+      return repo.listBackups(args[0] as string);
+    case 'libraryCreateBackup':
+      return repo.createBackup(args[0] as string);
+    case 'libraryRestoreBackup':
+      return repo.restoreBackup(args[0] as string, args[1] as string);
+    case 'libraryImportBookPackage':
+      return repo.importBookPackage(args[0] as string);
+    case 'libraryParseManuscriptFile': {
+      const filePath = args[0] as string;
+      const jobId = (args[1] as string | undefined) || '';
+      return parseManuscriptFileToPreview({
+        filePath,
+        jobId,
+        onProgress: (ev) => {
+          port?.postMessage({
+            type: 'event',
+            channel: 'library:importProgress',
+            payload: ev,
+          } satisfies WorkerEvent);
+        },
+      });
+    }
+    case 'libraryParseManuscriptText': {
+      const input = args[0] as {
+        kind: 'md' | 'txt' | 'paste';
+        title?: string;
+        text: string;
+        jobId?: string;
+      };
+      return parseManuscriptTextToPreview({
+        kind: input.kind,
+        title: input.title,
+        text: input.text,
+        jobId: input.jobId || '',
+        onProgress: (ev) => {
+          port?.postMessage({
+            type: 'event',
+            channel: 'library:importProgress',
+            payload: ev,
+          } satisfies WorkerEvent);
+        },
+      });
+    }
+    case 'libraryCommitImportedBook': {
+      const input = args[0] as CommitImportInput;
+      const jobId = (args[1] as string | undefined) || '';
+      return repo.commitImportedBook(input, jobId, (ev) => {
+        port?.postMessage({
+          type: 'event',
+          channel: 'library:importProgress',
+          payload: ev,
+        } satisfies WorkerEvent);
+      });
+    }
     case 'seedSampleBook':
       return repo.seedSampleBook();
     case 'getSettings':
@@ -378,6 +530,18 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       const config = modelsStore.setLocalOnly(Boolean(args[0]));
       void jobQueue.probeAndResumePausedBooks();
       return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+    }
+    case 'modelsSetBlockAllNetwork': {
+      const blocked = Boolean(args[0]);
+      const config = modelsStore.setBlockAllNetwork(blocked);
+      setGlobalNetworkBlocked(config.blockAllNetwork);
+      if (!blocked) {
+        void jobQueue.probeAndResumePausedBooks();
+      }
+      return modelsStore.toPublicState(config, secretsMap, keychainAvailableFlag);
+    }
+    case 'modelsGetPrivacyReport': {
+      return modelsStore.buildPrivacyReport();
     }
     case 'modelsSetTrustedLanHosts': {
       const hosts = Array.isArray(args[0]) ? (args[0] as string[]) : [];
@@ -443,11 +607,19 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       const model = args[1] as string;
       const cfg = modelsStore.readConfig();
       const provider = buildProvider(providerId);
-      return runSampleExtractionTest({
+      const res = await runSampleExtractionTest({
         provider,
         model,
         roleConfig: cfg.roles.extraction,
       });
+      if (
+        res.ok &&
+        typeof res.tokensPerSec === 'number' &&
+        res.tokensPerSec > 0
+      ) {
+        modelsStore.recordMeasuredTokensPerSec(res.tokensPerSec);
+      }
+      return res;
     }
     case 'modelsCheckActiveHealth': {
       const cfg = modelsStore.readConfig();
@@ -518,6 +690,37 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       return jobQueue.rescanChapter(args[0] as string, args[1] as number);
     case 'jobsRescanBook':
       return jobQueue.rescanBook(args[0] as string);
+    case 'jobsRebuildAnalysis':
+      return jobQueue.startRebuildAnalysis(args[0] as string);
+    case 'jobsCancelRebuildAnalysis':
+      return jobQueue.cancelRebuildAnalysis(args[0] as string);
+    case 'jobsResumeRebuildAnalysis':
+      return jobQueue.resumeRebuildAnalysis(args[0] as string);
+    case 'jobsGetRebuildProgress':
+      return jobQueue.getRebuildProgress(args[0] as string);
+    case 'jobsGetBookScanEstimate': {
+      const cfg = modelsStore.readConfig();
+      return repo.getBookScanEstimate(
+        args[0] as string,
+        cfg.measuredTokensPerSec ?? null
+      );
+    }
+    case 'jobsStartBookScan':
+      return jobQueue.startBookScan(
+        args[0] as string,
+        args[1] as ScanMode,
+        args[2] as { reviewEntitiesBeforeChecks?: boolean } | undefined
+      );
+    case 'jobsPauseBookScan':
+      return jobQueue.pauseBookScan(args[0] as string);
+    case 'jobsResumeBookScan':
+      return jobQueue.resumeBookScan(args[0] as string);
+    case 'jobsCancelBookScan':
+      return jobQueue.cancelBookScan(args[0] as string);
+    case 'jobsGetBookScanProgress':
+      return jobQueue.getBookScanProgress(args[0] as string);
+    case 'jobsFinishEntityReview':
+      return jobQueue.finishEntityReview(args[0] as string);
     case 'jobsGetStatus':
       return jobQueue.getStatusSnapshot(args[0] as string);
     case 'storyTimePlaceScene':
@@ -537,6 +740,13 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       );
     case 'entitiesGetSuggested':
       return repo.getSuggestedEntities(args[0] as string);
+    case 'entitiesGetReviewBundle':
+      return repo.getEntityReviewBundle(args[0] as string);
+    case 'entitiesBulkResolveSuggested':
+      return repo.bulkResolveSuggestedEntities(
+        args[0] as string,
+        args[1] as BulkEntityReviewInput
+      );
     case 'entitiesConfirmSuggested':
       return repo.confirmSuggestedEntity(args[0] as string, args[1] as string);
     case 'entitiesMergeSuggested':
@@ -571,6 +781,8 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
     }
     case 'canonGetIssues':
       return repo.getIssues(args[0] as string);
+    case 'canonGetPrecisionFeedback':
+      return repo.getPrecisionFeedback(args[0] as string);
     case 'canonUpdateState': {
       const payload = args[0] as {
         bookId?: string;
@@ -597,7 +809,7 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
       const payload = args[0] as {
         bookId?: string;
         conflictId: string;
-        resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
+        resolution: ConflictResolutionAction;
       };
       if (!payload.bookId) return { ok: true };
       const issues = repo.resolveConflict(
@@ -605,8 +817,30 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
         payload.conflictId,
         payload.resolution
       );
-      return { ok: true, issues };
+      const precisionFeedback = repo.getPrecisionFeedback(payload.bookId);
+      return { ok: true, issues, precisionFeedback };
     }
+    case 'seriesList':
+      return repo.listSeries();
+    case 'seriesCreate':
+      return repo.createSeries(
+        args[0] as { name: string; description?: string; bookIds?: string[] }
+      );
+    case 'seriesUpdate':
+      return repo.updateSeries(
+        args[0] as string,
+        args[1] as { name?: string; description?: string; bookIds?: string[] }
+      );
+    case 'seriesDelete':
+      return { ok: repo.deleteSeries(args[0] as string) };
+    case 'seriesAssignBook':
+      return repo.assignBookToSeries(
+        args[0] as string,
+        (args[1] as string | null) ?? null,
+        args[2] as number | undefined
+      );
+    case 'seriesGetSharedCanon':
+      return repo.getSeriesSharedCanon(args[0] as string);
     case 'timelineQueryEvents':
       return repo.queryTimelineEvents(
         args[0] as string,
@@ -807,6 +1041,132 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
         };
       return languageTool.ensureStatus(spellSettings);
     }
+    case 'diagnosticsGetReport': {
+      const targetBookId =
+        typeof args[0] === 'string' && args[0].trim() ? args[0].trim() : null;
+      const cfg = modelsStore.readConfig();
+      const pub = modelsStore.toPublicState(cfg, secretsMap, keychainAvailableFlag);
+      const privacy = modelsStore.buildPrivacyReport(cfg);
+
+      const providerChecks = await Promise.all(
+        pub.providers.map(async (p) => {
+          if (!p.enabled) {
+            return {
+              ...p,
+              health: {
+                ok: false,
+                providerId: p.id,
+                latencyMs: 0,
+                error: 'Provider is disabled.',
+                checkedAt: new Date().toISOString(),
+              },
+            };
+          }
+          try {
+            const inst = buildProvider(p.id);
+            const h = await inst.health();
+            return { ...p, health: h };
+          } catch (err) {
+            return {
+              ...p,
+              health: {
+                ok: false,
+                providerId: p.id,
+                latencyMs: 0,
+                error: err instanceof Error ? err.message : String(err),
+                checkedAt: new Date().toISOString(),
+              },
+            };
+          }
+        })
+      );
+
+      const booksList = repo.listBooks().books;
+      let totalLibraryBytes = 0;
+      for (const b of booksList) {
+        try {
+          const fp = repo.bookFilePath(b.id);
+          if (fs.existsSync(fp)) {
+            totalLibraryBytes += fs.statSync(fp).size;
+          }
+        } catch {
+          // Ignore unreadable size
+        }
+      }
+
+      const activeId = targetBookId || booksList[0]?.id || null;
+      const queueSnap = activeId
+        ? jobQueue.getStatusSnapshot(activeId)
+        : {
+            bookId: null,
+            pendingCount: 0,
+            runningCount: 0,
+            failedCount: 0,
+            pausedReason: null,
+            pausedMessage: null,
+          };
+
+      let sizeBytes: number | null = null;
+      let filePath: string | null = null;
+      let integrityOk: boolean | null = null;
+      let quickCheckResult: string | null = null;
+      let schemaVersion: number | null = null;
+
+      if (activeId) {
+        filePath = repo.bookFilePath(activeId);
+        if (fs.existsSync(filePath)) {
+          try {
+            sizeBytes = fs.statSync(filePath).size;
+          } catch {
+            sizeBytes = null;
+          }
+          const integ = checkBookIntegrityOnDisk(filePath);
+          integrityOk = integ.ok;
+          quickCheckResult = integ.quickCheckResult;
+          schemaVersion = integ.schemaVersion;
+        }
+      }
+
+      const report: DiagnosticsReport = {
+        generatedAt: new Date().toISOString(),
+        appVersion: '0.1.0',
+        platform: process.platform,
+        nodeVersion: process.version,
+        workerState: {
+          alive: true,
+          totalRestarts: 0,
+          consecutiveAttempts: 0,
+          lastRestartAt: null,
+          lastRestartReason: null,
+        },
+        privacy,
+        providers: providerChecks,
+        roles: pub.roles,
+        structuredOutputWarnings: pub.structuredOutputWarnings || {},
+        queueState: {
+          bookId: activeId,
+          pendingCount: queueSnap.pendingCount,
+          runningCount: queueSnap.runningCount,
+          failedCount: queueSnap.failedCount,
+          pausedReason: queueSnap.pausedReason ?? null,
+          pausedMessage: queueSnap.pausedMessage ?? null,
+        },
+        database: {
+          bookId: activeId,
+          filePath,
+          sizeBytes,
+          totalLibraryBytes,
+          bookCount: booksList.length,
+          integrityOk,
+          quickCheckResult,
+          schemaVersion,
+          expectedVersion: LATEST_SCHEMA_VERSION,
+        },
+        logFilePath: logger.getLogFilePath(),
+        recentErrors: logger.getRecentErrors(50),
+      };
+      return report;
+    }
     case 'jobsResumeBooks': {
       const bookIds = Array.isArray(args[0]) ? (args[0] as string[]) : [];
       for (const id of bookIds) {
@@ -816,6 +1176,7 @@ async function dispatch(method: WorkerMethod, args: unknown[]): Promise<unknown>
     }
     case 'shutdown': {
       jobQueue.dispose();
+      await repo.flushPendingBackups().catch(() => {});
       await languageTool.stop();
       try {
         const index = repo.listBooks();
@@ -853,6 +1214,9 @@ port.on('message', async (req: WorkerRequest) => {
     };
     port.postMessage(res);
   } catch (err) {
+    logger.error('worker', `rpc_failed:${String(req.method)}`, err, {
+      method: req.method,
+    });
     const res: WorkerResponse = {
       type: 'response',
       id: req.id,

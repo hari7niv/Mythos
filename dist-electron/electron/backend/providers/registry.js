@@ -14,6 +14,7 @@ const openaiCompatible_1 = require("./openaiCompatible");
 const types_1 = require("./types");
 const DEFAULT_MODELS_CONFIG = {
     localOnly: true,
+    blockAllNetwork: false,
     trustedLanHosts: [],
     onboardingCompleted: false,
     providers: [],
@@ -114,10 +115,15 @@ class ModelsConfigStore {
             const parsed = JSON.parse(raw);
             return {
                 localOnly: parsed.localOnly ?? true,
+                blockAllNetwork: Boolean(parsed.blockAllNetwork),
                 trustedLanHosts: Array.isArray(parsed.trustedLanHosts)
                     ? parsed.trustedLanHosts
                     : [],
                 onboardingCompleted: Boolean(parsed.onboardingCompleted),
+                measuredTokensPerSec: typeof parsed.measuredTokensPerSec === 'number' &&
+                    parsed.measuredTokensPerSec > 0
+                    ? parsed.measuredTokensPerSec
+                    : undefined,
                 providers: Array.isArray(parsed.providers) ? parsed.providers : [],
                 roles: {
                     extraction: normalizeRoleAssignment('extraction', parsed.roles?.extraction),
@@ -153,12 +159,100 @@ class ModelsConfigStore {
         });
         return {
             localOnly: config.localOnly,
+            blockAllNetwork: Boolean(config.blockAllNetwork),
             trustedLanHosts: config.trustedLanHosts || [],
             onboardingCompleted: Boolean(config.onboardingCompleted),
             keychainAvailable,
             providers,
             roles: config.roles,
             structuredOutputWarnings: config.structuredOutputWarnings || {},
+        };
+    }
+    setBlockAllNetwork(blockAllNetwork) {
+        const current = this.readConfig();
+        current.blockAllNetwork = Boolean(blockAllNetwork);
+        this.writeConfig(current);
+        return current;
+    }
+    buildPrivacyReport(config) {
+        const cfg = config ?? this.readConfig();
+        const blockAllNetwork = Boolean(cfg.blockAllNetwork);
+        if (blockAllNetwork) {
+            return {
+                blockAllNetwork: true,
+                localOnly: cfg.localOnly,
+                hasCloudProviderAssigned: false,
+                allowedHosts: [],
+                statement: 'All network traffic is blocked. Only offline continuity rules, spellcheck, and your local SQLite book files run.',
+                telemetryEnabled: false,
+            };
+        }
+        const hostMap = new Map();
+        for (const p of cfg.providers) {
+            if (!p.enabled)
+                continue;
+            let origin = p.baseUrl;
+            try {
+                origin = new URL(p.baseUrl).origin;
+            }
+            catch {
+                origin = p.baseUrl;
+            }
+            const isLocal = (0, types_1.isLocalhostUrl)(p.baseUrl);
+            const isTrustedLan = !isLocal && (0, types_1.isTrustedLanHostUrl)(p.baseUrl, cfg.trustedLanHosts);
+            if (cfg.localOnly && !isLocal && !isTrustedLan) {
+                continue;
+            }
+            const kind = isLocal
+                ? 'local'
+                : isTrustedLan
+                    ? 'trusted-lan'
+                    : 'cloud';
+            const existing = hostMap.get(origin);
+            if (existing) {
+                if (!existing.providerNames.includes(p.name)) {
+                    existing.providerNames.push(p.name);
+                }
+            }
+            else {
+                hostMap.set(origin, {
+                    origin,
+                    kind,
+                    providerNames: [p.name],
+                });
+            }
+        }
+        for (const host of cfg.trustedLanHosts || []) {
+            const cleaned = (0, types_1.normalizeTrustedHostEntry)(host);
+            if (!cleaned)
+                continue;
+            const origin = `http://${cleaned}`;
+            if (!hostMap.has(origin) && !hostMap.has(`https://${cleaned}`)) {
+                hostMap.set(origin, {
+                    origin,
+                    kind: 'trusted-lan',
+                    providerNames: ['Trusted LAN allowlist'],
+                });
+            }
+        }
+        const assignedProviderIds = new Set(Object.values(cfg.roles)
+            .map((r) => r.providerId)
+            .filter(Boolean));
+        const hasCloudProviderAssigned = cfg.providers.some((p) => {
+            if (!p.enabled || !assignedProviderIds.has(p.id))
+                return false;
+            if (p.type === 'anthropic')
+                return true;
+            return (!(0, types_1.isLocalhostUrl)(p.baseUrl) &&
+                !(0, types_1.isTrustedLanHostUrl)(p.baseUrl, cfg.trustedLanHosts));
+        });
+        return {
+            blockAllNetwork: false,
+            localOnly: cfg.localOnly,
+            hasCloudProviderAssigned,
+            allowedHosts: Array.from(hostMap.values()),
+            statement: 'Your writing never leaves your machine unless you assign a cloud provider for a model role. Zero telemetry leaves Mythos.',
+            telemetryEnabled: false,
         };
     }
     setTrustedLanHosts(hosts) {
@@ -173,6 +267,13 @@ class ModelsConfigStore {
         current.onboardingCompleted = completed;
         this.writeConfig(current);
         return current;
+    }
+    recordMeasuredTokensPerSec(tokPerSec) {
+        if (!Number.isFinite(tokPerSec) || tokPerSec <= 0)
+            return;
+        const current = this.readConfig();
+        current.measuredTokensPerSec = Number(tokPerSec.toFixed(1));
+        this.writeConfig(current);
     }
     getPromptOnlyModelsForProvider(providerId) {
         const cfg = this.readConfig();

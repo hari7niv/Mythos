@@ -97,8 +97,16 @@ const EXTRACTION_SYSTEM_PROMPT = [
     '4. Use null when unsure (resolved_entity_id, claimed_by, location, from).',
     '5. Every evidence field MUST be an exact verbatim substring of the TARGET PARAGRAPH.',
 ].join('\n');
+const QUICK_EXTRACTION_SYSTEM_PROMPT = [
+    EXTRACTION_SYSTEM_PROMPT,
+    '6. QUICK SCAN MODE: focus strictly on characters/locations mentioned and trait/status/location facts (return empty arrays [] for events and relationships).',
+].join('\n');
 async function extractAndPersistParagraph(params) {
     const { db, provider, model, sceneId, paragraphId, paragraphIdx, textHash, roleConfig } = params;
+    const isQuickMode = params.mode === 'quick';
+    const systemPrompt = isQuickMode
+        ? QUICK_EXTRACTION_SYSTEM_PROMPT
+        : EXTRACTION_SYSTEM_PROMPT;
     const registry = params.registry || facts_1.DEFAULT_ATTRIBUTE_REGISTRY;
     const pRow = db
         .prepare('SELECT id, text, text_hash FROM paragraphs WHERE id = ? AND scene_id = ?')
@@ -127,7 +135,7 @@ async function extractAndPersistParagraph(params) {
     let rawOutput = null;
     try {
         rawOutput = await provider.generateJSON(exports.ExtractionOutputSchema, [
-            { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+            { role: 'system', content: systemPrompt },
             { role: 'user', content: contextPack.promptText },
         ], {
             model,
@@ -150,7 +158,7 @@ async function extractAndPersistParagraph(params) {
                 schemaTokens: 550,
             });
             rawOutput = await provider.generateJSON(exports.ExtractionOutputSchema, [
-                { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: contextPack.promptText },
             ], {
                 model,
@@ -482,31 +490,33 @@ async function extractAndPersistParagraph(params) {
       )
     `);
         const insertEventParticipant = db.prepare('INSERT OR IGNORE INTO event_participants (event_id, entity_id, role) VALUES (?, ?, ?)');
-        rawOutput.events.forEach((ev, idx) => {
-            const eventId = `ev_${crypto_1.default.randomUUID().slice(0, 10)}`;
-            const locId = ev.location ? resolveEntity(ev.location, 'location') : sceneRow?.location_entity_id ?? null;
-            insertEvent.run({
-                id: eventId,
-                scene_id: sceneId,
-                paragraph_id: paragraphId,
-                title: normalizeWhitespace(ev.title),
-                summary: normalizeWhitespace(ev.summary),
-                story_time: storyTime + idx * 1e-4,
-                location_id: locId,
-                chapter_number: chapterNumber,
-                order_index: paragraphIdx * 10 + idx,
-                paragraph_idx: paragraphIdx,
-            });
-            for (const participant of ev.participants) {
-                const pid = resolveEntity(participant, 'character');
-                if (pid) {
-                    insertEventParticipant.run(eventId, pid, 'participant');
-                    changedEntityIdsSet.add(pid);
+        if (!isQuickMode) {
+            rawOutput.events.forEach((ev, idx) => {
+                const eventId = `ev_${crypto_1.default.randomUUID().slice(0, 10)}`;
+                const locId = ev.location ? resolveEntity(ev.location, 'location') : sceneRow?.location_entity_id ?? null;
+                insertEvent.run({
+                    id: eventId,
+                    scene_id: sceneId,
+                    paragraph_id: paragraphId,
+                    title: normalizeWhitespace(ev.title),
+                    summary: normalizeWhitespace(ev.summary),
+                    story_time: storyTime + idx * 1e-4,
+                    location_id: locId,
+                    chapter_number: chapterNumber,
+                    order_index: paragraphIdx * 10 + idx,
+                    paragraph_idx: paragraphIdx,
+                });
+                for (const participant of ev.participants) {
+                    const pid = resolveEntity(participant, 'character');
+                    if (pid) {
+                        insertEventParticipant.run(eventId, pid, 'participant');
+                        changedEntityIdsSet.add(pid);
+                    }
                 }
-            }
-            changedEventIds.push(eventId);
-            eventsWritten += 1;
-        });
+                changedEventIds.push(eventId);
+                eventsWritten += 1;
+            });
+        }
         const insertRel = db.prepare(`
       INSERT INTO relationships (
         id, a_id, b_id, type, directed, from_story_time, to_story_time,
@@ -516,28 +526,30 @@ async function extractAndPersistParagraph(params) {
         @paragraph_id, @evidence, @label, 0
       )
     `);
-        for (const rel of groundedRelationships) {
-            const aId = resolveEntity(rel.a, 'character');
-            const bId = resolveEntity(rel.b, 'character');
-            if (!aId || !bId || aId === bId)
-                continue;
-            const relId = `rel_${crypto_1.default.randomUUID().slice(0, 10)}`;
-            const cleanType = normalizeWhitespace(rel.type);
-            insertRel.run({
-                id: relId,
-                a_id: aId,
-                b_id: bId,
-                type: cleanType,
-                directed: rel.directed ? 1 : 0,
-                from_story_time: storyTime,
-                paragraph_id: paragraphId,
-                evidence: normalizeWhitespace(rel.evidence),
-                label: cleanType,
-            });
-            changedEntityIdsSet.add(aId);
-            changedEntityIdsSet.add(bId);
-            changedRelationshipIds.push(relId);
-            relationshipsWritten += 1;
+        if (!isQuickMode) {
+            for (const rel of groundedRelationships) {
+                const aId = resolveEntity(rel.a, 'character');
+                const bId = resolveEntity(rel.b, 'character');
+                if (!aId || !bId || aId === bId)
+                    continue;
+                const relId = `rel_${crypto_1.default.randomUUID().slice(0, 10)}`;
+                const cleanType = normalizeWhitespace(rel.type);
+                insertRel.run({
+                    id: relId,
+                    a_id: aId,
+                    b_id: bId,
+                    type: cleanType,
+                    directed: rel.directed ? 1 : 0,
+                    from_story_time: storyTime,
+                    paragraph_id: paragraphId,
+                    evidence: normalizeWhitespace(rel.evidence),
+                    label: cleanType,
+                });
+                changedEntityIdsSet.add(aId);
+                changedEntityIdsSet.add(bId);
+                changedRelationshipIds.push(relId);
+                relationshipsWritten += 1;
+            }
         }
         db.prepare(`UPDATE paragraphs
        SET analyzed_hash = ?, status = 'analyzed'

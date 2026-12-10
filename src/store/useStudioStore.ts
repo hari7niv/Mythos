@@ -3,6 +3,7 @@ import { SAMPLE_PROJECT } from '@/data/sampleManuscript';
 import { bookStorageBridge } from '@/services/bookStorageBridge';
 import { jobsBridge } from '@/services/jobsBridge';
 import { loreBridge } from '@/services/loreBridge';
+import { seriesBridge } from '@/services/seriesBridge';
 import { storyTimeBridge } from '@/services/storyTimeBridge';
 import { timelineGraphBridge } from '@/services/timelineGraphBridge';
 import { writingBridge } from '@/services/writingBridge';
@@ -10,21 +11,26 @@ import type {
   AppScreen,
   BinderNode,
   BinderSectionType,
+  BookIntegrityReport,
   BookMeta,
+  BookPrecisionFeedback,
   BookRecord,
   CanonConflict,
   CausalLink,
+  CommitImportInput,
   CoverVariant,
   CreateBookInput,
   EditorDisplayMode,
   EntityRecord,
   ExportFormat,
   GlobalSettings,
+  IntentionalReason,
   LoreQAEntry,
   ProjectDeltaPayload,
   RelationshipEdge,
   SceneItem,
   SceneTimeMode,
+  SeriesRecord,
   SpellGrammarSettings,
   SpellingIssue,
   StoryTimeAnchor,
@@ -76,6 +82,8 @@ interface StudioState {
   // Top-level screen & Library
   screen: AppScreen;
   books: BookMeta[];
+  series: SeriesRecord[];
+  precisionFeedback: BookPrecisionFeedback | null;
   currentBookId: string | null;
   currentBookGenre?: string;
   currentBookCover: CoverVariant;
@@ -135,12 +143,20 @@ interface StudioState {
   relationNodePositions: Record<string, { x: number; y: number }>;
   lastSavedAt: string;
   isSaving: boolean;
+  corruptBookReport: BookIntegrityReport | null;
+  scanPromptBookId: string | null;
 
   // Library Actions
   initLibrary: () => Promise<void>;
   openBook: (bookId: string) => Promise<void>;
+  dismissCorruptBookReport: () => void;
+  openScanModalForBook: (bookId: string) => void;
+  dismissScanPrompt: () => void;
+  restoreBookFromBackup: (bookId: string, filename: string) => Promise<boolean>;
+  importBookPackage: () => Promise<{ canceled?: boolean; error?: string }>;
   returnToLibrary: () => Promise<void>;
   createBook: (input: CreateBookInput) => Promise<void>;
+  commitImportedBook: (input: CommitImportInput, jobId?: string) => Promise<void>;
   renameBook: (bookId: string, newTitle: string) => Promise<void>;
   duplicateBook: (bookId: string) => Promise<void>;
   deleteBook: (bookId: string) => Promise<void>;
@@ -236,11 +252,34 @@ interface StudioState {
 
   // Canon & Conflict Actions
   setConflicts: (bookId: string, issues: CanonConflict[]) => void;
+  refreshPrecisionFeedback: () => Promise<void>;
   resolveConflictUpdateCanon: (conflictId: string) => Promise<void>;
   resolveConflictFixText: (conflictId: string) => Promise<void>;
   resolveConflictDisguise: (conflictId: string) => Promise<void>;
+  resolveConflictIntentional: (
+    conflictId: string,
+    reason: IntentionalReason
+  ) => Promise<void>;
   resolveConflictIgnore: (conflictId: string) => Promise<void>;
   resolveConflictDismissMaybe: (conflictId: string) => Promise<void>;
+
+  // Series Actions
+  createSeries: (input: {
+    name: string;
+    description?: string;
+    bookIds?: string[];
+  }) => Promise<SeriesRecord | null>;
+  assignBookToSeries: (
+    bookId: string,
+    seriesId: string | null,
+    order?: number
+  ) => Promise<void>;
+  deleteSeries: (seriesId: string) => Promise<void>;
+  reorderSeriesBook: (
+    seriesId: string,
+    bookId: string,
+    direction: 'up' | 'down'
+  ) => Promise<void>;
 
   // Dossier & Lore AI Actions
   openEntityDossier: (entityId: string, subTab?: 'profile' | 'ask-ai') => void;
@@ -476,6 +515,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
   return {
     screen: 'library',
     books: [],
+    series: [],
+    precisionFeedback: null,
     currentBookId: null,
     currentBookGenre: undefined,
     currentBookCover: 'slate',
@@ -536,6 +577,35 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
     lastSavedAt: 'Saved',
     isSaving: false,
+    corruptBookReport: null,
+    scanPromptBookId: null,
+
+    dismissCorruptBookReport: () => set({ corruptBookReport: null }),
+    openScanModalForBook: (bookId) => set({ scanPromptBookId: bookId }),
+    dismissScanPrompt: () => set({ scanPromptBookId: null }),
+
+    restoreBookFromBackup: async (bookId, filename) => {
+      const restored = await bookStorageBridge.restoreBackup(bookId, filename);
+      if (!restored) return false;
+      const index = await bookStorageBridge.listBooks();
+      set({
+        books: index.books,
+        corruptBookReport: null,
+      });
+      await get().openBook(bookId);
+      return true;
+    },
+
+    importBookPackage: async () => {
+      const res = await bookStorageBridge.pickAndImportBookPackage();
+      if (res.canceled || res.error || !res.book) {
+        return { canceled: res.canceled, error: res.error };
+      }
+      const index = await bookStorageBridge.listBooks();
+      set({ books: index.books, lastOpenedBookId: res.book.id });
+      await get().openBook(res.book.id);
+      return {};
+    },
 
     initLibrary: async () => {
       set({ libraryLoading: true, libraryError: null });
@@ -546,6 +616,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         ]);
         set({
           books: index.books,
+          series: index.series || [],
           lastOpenedBookId: index.lastOpenedBookId,
           globalSettings: settings,
           theme: settings.theme,
@@ -561,6 +632,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     openBook: async (bookId) => {
       await get().flushSave();
+      const integrity = await bookStorageBridge.checkBookIntegrity(bookId);
+      if (!integrity.ok) {
+        set({ corruptBookReport: integrity });
+        return;
+      }
       const book = await bookStorageBridge.loadBook(bookId);
       if (!book) {
         set({ libraryError: 'Could not open the selected book.' });
@@ -625,6 +701,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
 
       syncTimelineFiltersToHash(book.id, filters);
+      loreBridge
+        .getPrecisionFeedback(book.id)
+        .then((pf) => {
+          if (get().currentBookId === book.id) {
+            set({ precisionFeedback: pf });
+          }
+        })
+        .catch(() => {});
     },
 
     returnToLibrary: async () => {
@@ -634,6 +718,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         screen: 'library',
         books: index.books,
+        series: index.series || [],
         lastOpenedBookId: index.lastOpenedBookId,
         selectedDossierEntityId: null,
         loreDrawerOpen: false,
@@ -647,8 +732,24 @@ export const useStudioStore = create<StudioState>((set, get) => {
     createBook: async (input) => {
       const created = await bookStorageBridge.createBook(input);
       const index = await bookStorageBridge.listBooks();
-      set({ books: index.books, lastOpenedBookId: created.id });
+      set({
+        books: index.books,
+        series: index.series || [],
+        lastOpenedBookId: created.id,
+      });
       await get().openBook(created.id);
+    },
+
+    commitImportedBook: async (input, jobId) => {
+      const created = await bookStorageBridge.commitImportedBook(input, jobId);
+      const index = await bookStorageBridge.listBooks();
+      set({
+        books: index.books,
+        series: index.series || [],
+        lastOpenedBookId: created.id,
+      });
+      await get().openBook(created.id);
+      set({ scanPromptBookId: created.id });
     },
 
     renameBook: async (bookId, newTitle) => {
@@ -1027,7 +1128,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeSceneId: createdSceneId || state.activeSceneId,
         selectedBinderNodeId: createdNodeId || state.selectedBinderNodeId,
       });
-      scheduleAutosave();
+      void get().flushSave();
     },
 
     renameBinderNode: (nodeId, newTitle) => {
@@ -1788,10 +1889,24 @@ export const useStudioStore = create<StudioState>((set, get) => {
         conflictId,
         resolution: 'update-canon',
       });
-      if (res.issues) {
-        set({ conflicts: res.issues });
+      if (res.issues || res.precisionFeedback) {
+        set({
+          ...(res.issues ? { conflicts: res.issues } : {}),
+          ...(res.precisionFeedback
+            ? { precisionFeedback: res.precisionFeedback }
+            : {}),
+        });
       }
       scheduleAutosave();
+    },
+
+    refreshPrecisionFeedback: async () => {
+      const bookId = get().currentBookId;
+      if (!bookId) return;
+      const pf = await loreBridge.getPrecisionFeedback(bookId);
+      if (get().currentBookId === bookId) {
+        set({ precisionFeedback: pf });
+      }
     },
 
     resolveConflictFixText: async (conflictId) => {
@@ -1801,7 +1916,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       set({
         conflicts: state.conflicts.map((c) =>
-          c.id === conflictId ? { ...c, status: 'resolved' } : c
+          c.id === conflictId
+            ? { ...c, status: 'resolved', dbStatus: 'resolved' }
+            : c
         ),
         highlightConflictWord: {
           sceneId: conflict.sceneId,
@@ -1820,16 +1937,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
         conflictId,
         resolution: 'fix-text',
       });
-      if (res.issues) {
-        set({ conflicts: res.issues });
+      if (res.issues || res.precisionFeedback) {
+        set({
+          ...(res.issues ? { conflicts: res.issues } : {}),
+          ...(res.precisionFeedback
+            ? { precisionFeedback: res.precisionFeedback }
+            : {}),
+        });
       }
       scheduleAutosave();
     },
 
-    resolveConflictDisguise: async (conflictId) => {
+    resolveConflictIntentional: async (conflictId, reason) => {
       const state = get();
       const conflict = state.conflicts.find((c) => c.id === conflictId);
       if (!conflict) return;
+
+      const reasonLabels: Record<IntentionalReason, string> = {
+        disguise: 'in-universe disguise/lie',
+        flashback: 'intentional flashback/time shift',
+        unreliable_narrator: 'unreliable narrator claim',
+      };
 
       set({
         conflicts: state.conflicts.map((c) =>
@@ -1837,7 +1965,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
             ? {
                 ...c,
                 status: 'disguise',
-                note: `Marked as intentional in-universe disguise/lie. True canon remains ${conflict.establishedValue}.`,
+                dbStatus: 'ignored',
+                intentionalKind: reason,
+                note: `Marked as ${reasonLabels[reason]}. True canon remains ${conflict.establishedValue}.`,
               }
             : c
         ),
@@ -1846,12 +1976,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const res = await loreBridge.resolveConflict({
         bookId: state.currentBookId || undefined,
         conflictId,
-        resolution: 'disguise',
+        resolution: reason,
       });
-      if (res.issues) {
-        set({ conflicts: res.issues });
+      if (res.issues || res.precisionFeedback) {
+        set({
+          ...(res.issues ? { conflicts: res.issues } : {}),
+          ...(res.precisionFeedback
+            ? { precisionFeedback: res.precisionFeedback }
+            : {}),
+        });
       }
       scheduleAutosave();
+    },
+
+    resolveConflictDisguise: async (conflictId) => {
+      await get().resolveConflictIntentional(conflictId, 'disguise');
     },
 
     resolveConflictIgnore: async (conflictId) => {
@@ -1861,7 +2000,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       set({
         conflicts: state.conflicts.map((c) =>
-          c.id === conflictId ? { ...c, status: 'disguise' } : c
+          c.id === conflictId
+            ? { ...c, status: 'disguise', dbStatus: 'ignored' }
+            : c
         ),
       });
 
@@ -1870,8 +2011,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
         conflictId,
         resolution: 'ignore',
       });
-      if (res.issues) {
-        set({ conflicts: res.issues });
+      if (res.issues || res.precisionFeedback) {
+        set({
+          ...(res.issues ? { conflicts: res.issues } : {}),
+          ...(res.precisionFeedback
+            ? { precisionFeedback: res.precisionFeedback }
+            : {}),
+        });
       }
       scheduleAutosave();
     },
@@ -1880,7 +2026,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const state = get();
       set({
         conflicts: state.conflicts.map((c) =>
-          c.id === conflictId ? { ...c, status: 'resolved' } : c
+          c.id === conflictId
+            ? { ...c, status: 'resolved', dbStatus: 'ignored' }
+            : c
         ),
       });
 
@@ -1889,10 +2037,49 @@ export const useStudioStore = create<StudioState>((set, get) => {
         conflictId,
         resolution: 'dismiss-maybe',
       });
-      if (res.issues) {
-        set({ conflicts: res.issues });
+      if (res.issues || res.precisionFeedback) {
+        set({
+          ...(res.issues ? { conflicts: res.issues } : {}),
+          ...(res.precisionFeedback
+            ? { precisionFeedback: res.precisionFeedback }
+            : {}),
+        });
       }
       scheduleAutosave();
+    },
+
+    createSeries: async (input) => {
+      const created = await seriesBridge.create(input);
+      const index = await bookStorageBridge.listBooks();
+      set({ books: index.books, series: index.series || [] });
+      return created;
+    },
+
+    assignBookToSeries: async (bookId, seriesId, order) => {
+      const updated = await seriesBridge.assignBook(bookId, seriesId, order);
+      if (updated) {
+        set({ books: updated.books, series: updated.series || [] });
+      }
+    },
+
+    deleteSeries: async (seriesId) => {
+      await seriesBridge.remove(seriesId);
+      const index = await bookStorageBridge.listBooks();
+      set({ books: index.books, series: index.series || [] });
+    },
+
+    reorderSeriesBook: async (seriesId, bookId, direction) => {
+      const target = get().series.find((s) => s.id === seriesId);
+      if (!target) return;
+      const idx = target.bookIds.indexOf(bookId);
+      if (idx < 0) return;
+      const swapWith = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapWith < 0 || swapWith >= target.bookIds.length) return;
+      const nextOrder = [...target.bookIds];
+      [nextOrder[idx], nextOrder[swapWith]] = [nextOrder[swapWith], nextOrder[idx]];
+      await seriesBridge.update(seriesId, { bookIds: nextOrder });
+      const index = await bookStorageBridge.listBooks();
+      set({ books: index.books, series: index.series || [] });
     },
 
     openEntityDossier: (entityId, subTab = 'profile') =>

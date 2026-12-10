@@ -33,12 +33,15 @@ export {
 } from './registry';
 export {
   LocalOnlyBlockedError,
+  NetworkBlockedError,
   assertEndpointAllowed,
   fetchWithTimeout,
   getHostFromUrl,
+  isGlobalNetworkBlocked,
   isLocalhostUrl,
   isTrustedLanHostUrl,
   normalizeTrustedHostEntry,
+  setGlobalNetworkBlocked,
   type ChatMessage,
   type ChatOptions,
   type EmbedOptions,

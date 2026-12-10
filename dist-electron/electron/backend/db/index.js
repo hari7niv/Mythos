@@ -1,10 +1,12 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.serializeBookToMarkdown = exports.buildEmptyBookRecord = exports.SqliteBookRepository = exports.upsertFact = exports.resolveCanonicalAttributeKey = exports.resolveAttributeDefinition = exports.normalizeValue = exports.isCanonFact = exports.getStateAt = exports.getEntityDossier = exports.DEFAULT_ATTRIBUTE_REGISTRY = exports.AttributeRegistryStore = exports.updateEventInDb = exports.reorderEventsInDb = exports.queryTimelineEventsInDb = exports.getDerivedRelationshipGraphInDb = exports.createManualEventInDb = exports.placeSceneInDb = exports.getStoryTimeOrderFromDb = exports.getStateAtFromDb = exports.computeDefaultStoryTime = exports.mergeSuggestedEntityInDb = exports.ignoreSuggestedEntityInDb = exports.getSuggestedEntitiesFromDb = exports.confirmSuggestedEntityInDb = exports.resolveIssueInDb = exports.getIssuesFromDb = exports.autoCloseVanishedIssuesForParagraph = exports.syncSceneParagraphs = exports.hashParagraphText = exports.extractParagraphsFromHtml = exports.diffAndSyncSceneParagraphs = exports.deleteParagraphWithCascade = exports.runMigrations = exports.MIGRATIONS = exports.openBookDatabase = void 0;
+exports.serializeBookToMarkdown = exports.buildEmptyBookRecord = exports.SqliteBookRepository = exports.SeriesStore = exports.upsertFact = exports.resolveCanonicalAttributeKey = exports.resolveAttributeDefinition = exports.normalizeValue = exports.isCanonFact = exports.getStateAt = exports.getEntityDossier = exports.DEFAULT_ATTRIBUTE_REGISTRY = exports.AttributeRegistryStore = exports.updateEventInDb = exports.reorderEventsInDb = exports.queryTimelineEventsInDb = exports.getDerivedRelationshipGraphInDb = exports.createManualEventInDb = exports.placeSceneInDb = exports.getStoryTimeOrderFromDb = exports.getStateAtFromDb = exports.computeDefaultStoryTime = exports.mergeSuggestedEntityInDb = exports.ignoreSuggestedEntityInDb = exports.getSuggestedEntitiesFromDb = exports.getEntityReviewBundleFromDb = exports.confirmSuggestedEntityInDb = exports.computeEntityMergeSuggestions = exports.bulkResolveSuggestedEntitiesInDb = exports.resolveIssueInDb = exports.getPrecisionFeedbackFromDb = exports.getIssuesFromDb = exports.computeTunedThreshold = exports.autoCloseVanishedIssuesForParagraph = exports.syncSceneParagraphs = exports.hashParagraphText = exports.extractParagraphsFromHtml = exports.diffAndSyncSceneParagraphs = exports.deleteParagraphWithCascade = exports.runMigrations = exports.checkBookIntegrityOnDisk = exports.MIGRATIONS = exports.LATEST_SCHEMA_VERSION = exports.openBookDatabase = void 0;
 var connection_1 = require("./connection");
 Object.defineProperty(exports, "openBookDatabase", { enumerable: true, get: function () { return connection_1.openBookDatabase; } });
 var schema_1 = require("./schema");
+Object.defineProperty(exports, "LATEST_SCHEMA_VERSION", { enumerable: true, get: function () { return schema_1.LATEST_SCHEMA_VERSION; } });
 Object.defineProperty(exports, "MIGRATIONS", { enumerable: true, get: function () { return schema_1.MIGRATIONS; } });
+Object.defineProperty(exports, "checkBookIntegrityOnDisk", { enumerable: true, get: function () { return schema_1.checkBookIntegrityOnDisk; } });
 Object.defineProperty(exports, "runMigrations", { enumerable: true, get: function () { return schema_1.runMigrations; } });
 var paragraphs_1 = require("./paragraphs");
 Object.defineProperty(exports, "deleteParagraphWithCascade", { enumerable: true, get: function () { return paragraphs_1.deleteParagraphWithCascade; } });
@@ -14,10 +16,15 @@ Object.defineProperty(exports, "hashParagraphText", { enumerable: true, get: fun
 Object.defineProperty(exports, "syncSceneParagraphs", { enumerable: true, get: function () { return paragraphs_1.syncSceneParagraphs; } });
 var issues_1 = require("./issues");
 Object.defineProperty(exports, "autoCloseVanishedIssuesForParagraph", { enumerable: true, get: function () { return issues_1.autoCloseVanishedIssuesForParagraph; } });
+Object.defineProperty(exports, "computeTunedThreshold", { enumerable: true, get: function () { return issues_1.computeTunedThreshold; } });
 Object.defineProperty(exports, "getIssuesFromDb", { enumerable: true, get: function () { return issues_1.getIssuesFromDb; } });
+Object.defineProperty(exports, "getPrecisionFeedbackFromDb", { enumerable: true, get: function () { return issues_1.getPrecisionFeedbackFromDb; } });
 Object.defineProperty(exports, "resolveIssueInDb", { enumerable: true, get: function () { return issues_1.resolveIssueInDb; } });
 var entities_1 = require("./entities");
+Object.defineProperty(exports, "bulkResolveSuggestedEntitiesInDb", { enumerable: true, get: function () { return entities_1.bulkResolveSuggestedEntitiesInDb; } });
+Object.defineProperty(exports, "computeEntityMergeSuggestions", { enumerable: true, get: function () { return entities_1.computeEntityMergeSuggestions; } });
 Object.defineProperty(exports, "confirmSuggestedEntityInDb", { enumerable: true, get: function () { return entities_1.confirmSuggestedEntityInDb; } });
+Object.defineProperty(exports, "getEntityReviewBundleFromDb", { enumerable: true, get: function () { return entities_1.getEntityReviewBundleFromDb; } });
 Object.defineProperty(exports, "getSuggestedEntitiesFromDb", { enumerable: true, get: function () { return entities_1.getSuggestedEntitiesFromDb; } });
 Object.defineProperty(exports, "ignoreSuggestedEntityInDb", { enumerable: true, get: function () { return entities_1.ignoreSuggestedEntityInDb; } });
 Object.defineProperty(exports, "mergeSuggestedEntityInDb", { enumerable: true, get: function () { return entities_1.mergeSuggestedEntityInDb; } });
@@ -42,6 +49,8 @@ Object.defineProperty(exports, "normalizeValue", { enumerable: true, get: functi
 Object.defineProperty(exports, "resolveAttributeDefinition", { enumerable: true, get: function () { return facts_1.resolveAttributeDefinition; } });
 Object.defineProperty(exports, "resolveCanonicalAttributeKey", { enumerable: true, get: function () { return facts_1.resolveCanonicalAttributeKey; } });
 Object.defineProperty(exports, "upsertFact", { enumerable: true, get: function () { return facts_1.upsertFact; } });
+var series_1 = require("./series");
+Object.defineProperty(exports, "SeriesStore", { enumerable: true, get: function () { return series_1.SeriesStore; } });
 var repository_1 = require("./repository");
 Object.defineProperty(exports, "SqliteBookRepository", { enumerable: true, get: function () { return repository_1.SqliteBookRepository; } });
 Object.defineProperty(exports, "buildEmptyBookRecord", { enumerable: true, get: function () { return repository_1.buildEmptyBookRecord; } });

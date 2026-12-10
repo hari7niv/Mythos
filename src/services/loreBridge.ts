@@ -1,6 +1,8 @@
 import type {
   AskStoryStreamChunk,
+  BookPrecisionFeedback,
   CanonConflict,
+  ConflictResolutionAction,
   EntityRecord,
   LoreCitation,
   LoreQAEntry,
@@ -27,6 +29,18 @@ export const loreBridge = {
     return null;
   },
 
+  async getPrecisionFeedback(bookId: string): Promise<BookPrecisionFeedback> {
+    if (window.electronAPI?.canon?.getPrecisionFeedback) {
+      return window.electronAPI.canon.getPrecisionFeedback(bookId);
+    }
+    return {
+      acceptedCount: 0,
+      ignoredCount: 0,
+      intentionalCount: 0,
+      tunedThreshold: 0.8,
+    };
+  },
+
   async updateCanonState(payload: {
     bookId?: string;
     entityId: string;
@@ -45,8 +59,12 @@ export const loreBridge = {
   async resolveConflict(payload: {
     bookId?: string;
     conflictId: string;
-    resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
-  }): Promise<{ ok: boolean; issues?: CanonConflict[] }> {
+    resolution: ConflictResolutionAction;
+  }): Promise<{
+    ok: boolean;
+    issues?: CanonConflict[];
+    precisionFeedback?: BookPrecisionFeedback;
+  }> {
     if (window.electronAPI?.canon?.resolveConflict) {
       return window.electronAPI.canon.resolveConflict(payload);
     }

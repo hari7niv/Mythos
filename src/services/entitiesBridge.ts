@@ -1,4 +1,8 @@
-import type { SuggestedEntity } from '@/types/studio';
+import type {
+  BulkEntityReviewInput,
+  EntityReviewBundle,
+  SuggestedEntity,
+} from '@/types/studio';
 
 export const entitiesBridge = {
   async getSuggested(bookId: string): Promise<SuggestedEntity[]> {
@@ -6,6 +10,23 @@ export const entitiesBridge = {
       return window.electronAPI.entities.getSuggested(bookId);
     }
     return [];
+  },
+
+  async getReviewBundle(bookId: string): Promise<EntityReviewBundle> {
+    if (window.electronAPI?.entities?.getReviewBundle) {
+      return window.electronAPI.entities.getReviewBundle(bookId);
+    }
+    return { suggested: [], confirmed: [], mergeSuggestions: [] };
+  },
+
+  async bulkResolveSuggested(
+    bookId: string,
+    input: BulkEntityReviewInput
+  ): Promise<EntityReviewBundle> {
+    if (window.electronAPI?.entities?.bulkResolveSuggested) {
+      return window.electronAPI.entities.bulkResolveSuggested(bookId, input);
+    }
+    return { suggested: [], confirmed: [], mergeSuggestions: [] };
   },
 
   async confirmSuggested(

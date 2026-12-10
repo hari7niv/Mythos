@@ -363,174 +363,174 @@ function generateContradictionCandidates(db, options) {
         const entityNames = namesByEntity.get(entityId) || [entityName];
         const statusFacts = entFacts.filter((f) => (0, facts_1.resolveCanonicalAttributeKey)(registry, f.attribute) === 'status');
         const deadFact = statusFacts.find((f) => terminalValues.has((0, facts_1.normalizeValue)('status', f.value, registry)));
-        if (!deadFact)
-            continue;
-        const deadTime = deadFact.story_time;
-        // Check every scene strictly after deadTime that is explicitly 'present' mode (not dream/flashback/flashforward/unknown)
-        for (const sc of scenes) {
-            if (sc.story_time <= deadTime)
-                continue;
-            if ((sc.time_mode || 'present') !== 'present')
-                continue;
-            if (hasResurrectionBetween(entityId, entityNames, deadTime, sc.story_time, stateChanges, events, registry)) {
-                continue;
-            }
-            // 3a. Dialogue speaker (`claimed_by = entityId`) in scene sc
-            const speakerHit = allFacts.find((f) => f.scene_id === sc.id &&
-                f.claimed_by === entityId &&
-                f.story_time > deadTime);
-            // 3b. Active non-corpse fact (`entity_id = entityId`) in scene sc
-            const actorFactHit = entFacts.find((f) => {
-                if (f.scene_id !== sc.id || f.story_time <= deadTime)
-                    return false;
-                const cAttr = (0, facts_1.resolveCanonicalAttributeKey)(registry, f.attribute);
-                if (cAttr === 'status' &&
-                    terminalValues.has((0, facts_1.normalizeValue)('status', f.value, registry))) {
-                    return false;
+        if (deadFact) {
+            const deadTime = deadFact.story_time;
+            // Check every scene strictly after deadTime that is explicitly 'present' mode (not dream/flashback/flashforward/unknown)
+            for (const sc of scenes) {
+                if (sc.story_time <= deadTime)
+                    continue;
+                if ((sc.time_mode || 'present') !== 'present')
+                    continue;
+                if (hasResurrectionBetween(entityId, entityNames, deadTime, sc.story_time, stateChanges, events, registry)) {
+                    continue;
                 }
-                return true;
-            });
-            // 3c. Participant in event inside scene sc (excluding funeral/memorial-only events)
-            const eventHit = events.find((ev) => {
-                if (ev.scene_id !== sc.id || ev.story_time <= deadTime)
-                    return false;
-                if (!ev.participant_ids_csv?.split(',').includes(entityId))
-                    return false;
-                if (POSTMORTEM_EVENT_REGEX.test(`${ev.title} ${ev.summary}`))
-                    return false;
-                return true;
-            });
-            // 3d. Scene POV or cast_ids_json with a paragraph mentioning entity (and not purely reiterating death)
-            let castParagraphHit = null;
-            if (!speakerHit && !actorFactHit && !eventHit) {
-                let castIds = [];
-                try {
-                    castIds = JSON.parse(sc.cast_ids_json || '[]');
-                }
-                catch {
-                    castIds = [];
-                }
-                const onlyReiteratesDeath = entFacts.some((f) => {
-                    if (f.scene_id !== sc.id)
+                // 3a. Dialogue speaker (`claimed_by = entityId`) in scene sc
+                const speakerHit = allFacts.find((f) => f.scene_id === sc.id &&
+                    f.claimed_by === entityId &&
+                    f.story_time > deadTime);
+                // 3b. Active non-corpse fact (`entity_id = entityId`) in scene sc
+                const actorFactHit = entFacts.find((f) => {
+                    if (f.scene_id !== sc.id || f.story_time <= deadTime)
                         return false;
                     const cAttr = (0, facts_1.resolveCanonicalAttributeKey)(registry, f.attribute);
-                    return (cAttr === 'status' &&
-                        terminalValues.has((0, facts_1.normalizeValue)('status', f.value, registry)));
+                    if (cAttr === 'status' &&
+                        terminalValues.has((0, facts_1.normalizeValue)('status', f.value, registry))) {
+                        return false;
+                    }
+                    return true;
                 });
-                if (!onlyReiteratesDeath &&
-                    (sc.pov_entity_id === entityId || castIds.includes(entityId))) {
-                    const paras = db
-                        .prepare('SELECT id, idx, text FROM paragraphs WHERE scene_id = ? ORDER BY idx ASC')
-                        .all(sc.id);
-                    for (const p of paras) {
-                        const low = p.text.toLowerCase();
-                        if (entityNames.some((n) => n.length >= 2 && low.includes(n.toLowerCase()))) {
-                            castParagraphHit = p;
-                            break;
+                // 3c. Participant in event inside scene sc (excluding funeral/memorial-only events)
+                const eventHit = events.find((ev) => {
+                    if (ev.scene_id !== sc.id || ev.story_time <= deadTime)
+                        return false;
+                    if (!ev.participant_ids_csv?.split(',').includes(entityId))
+                        return false;
+                    if (POSTMORTEM_EVENT_REGEX.test(`${ev.title} ${ev.summary}`))
+                        return false;
+                    return true;
+                });
+                // 3d. Scene POV or cast_ids_json with a paragraph mentioning entity (and not purely reiterating death)
+                let castParagraphHit = null;
+                if (!speakerHit && !actorFactHit && !eventHit) {
+                    let castIds = [];
+                    try {
+                        castIds = JSON.parse(sc.cast_ids_json || '[]');
+                    }
+                    catch {
+                        castIds = [];
+                    }
+                    const onlyReiteratesDeath = entFacts.some((f) => {
+                        if (f.scene_id !== sc.id)
+                            return false;
+                        const cAttr = (0, facts_1.resolveCanonicalAttributeKey)(registry, f.attribute);
+                        return (cAttr === 'status' &&
+                            terminalValues.has((0, facts_1.normalizeValue)('status', f.value, registry)));
+                    });
+                    if (!onlyReiteratesDeath &&
+                        (sc.pov_entity_id === entityId || castIds.includes(entityId))) {
+                        const paras = db
+                            .prepare('SELECT id, idx, text FROM paragraphs WHERE scene_id = ? ORDER BY idx ASC')
+                            .all(sc.id);
+                        for (const p of paras) {
+                            const low = p.text.toLowerCase();
+                            if (entityNames.some((n) => n.length >= 2 && low.includes(n.toLowerCase()))) {
+                                castParagraphHit = p;
+                                break;
+                            }
                         }
                     }
                 }
+                if (!speakerHit && !actorFactHit && !eventHit && !castParagraphHit) {
+                    continue;
+                }
+                const targetFact = actorFactHit || speakerHit || null;
+                const targetParaId = targetFact?.paragraph_id ||
+                    eventHit?.paragraph_id ||
+                    castParagraphHit?.id ||
+                    null;
+                const targetParaIdx = targetFact?.paragraph_idx ??
+                    eventHit?.paragraph_idx ??
+                    castParagraphHit?.idx ??
+                    1;
+                const targetEvidence = targetFact?.evidence ||
+                    eventHit?.title ||
+                    entityNames.find((n) => (castParagraphHit?.text || '').toLowerCase().includes(n.toLowerCase())) ||
+                    entityName;
+                const idB = targetFact?.id ||
+                    `scene:${sc.id}:${targetParaId || 'cast'}`;
+                const sig = buildIssueSignature(entityId, 'status', deadFact.id, idB);
+                if (targetFact) {
+                    terminalPairKeys.add(`${deadFact.id}::${targetFact.id}`);
+                }
+                pushCandidate({
+                    signature: sig,
+                    kind: 'terminal_presence',
+                    entityId,
+                    entityName,
+                    attribute: 'status',
+                    attributeLabel: statusDef?.label || 'Status',
+                    factAId: deadFact.id,
+                    factBId: targetFact?.id ?? null,
+                    valueA: deadFact.value,
+                    valueB: actorFactHit
+                        ? actorFactHit.value
+                        : speakerHit
+                            ? 'Speaking in scene'
+                            : 'Active in scene',
+                    evidenceA: deadFact.evidence,
+                    evidenceB: targetEvidence,
+                    sceneAId: deadFact.scene_id,
+                    sceneBId: sc.id,
+                    chapterA: deadFact.chapter_number ?? 1,
+                    chapterB: sc.chapter_number,
+                    paragraphAId: deadFact.paragraph_id,
+                    paragraphBId: targetParaId,
+                    paragraphAIdx: deadFact.paragraph_idx ?? 1,
+                    paragraphBIdx: targetParaIdx,
+                    storyTimeA: deadTime,
+                    storyTimeB: sc.story_time,
+                    surroundingContextA: getSurroundingContext(db, deadFact.scene_id, deadFact.paragraph_idx, deadFact.evidence),
+                    surroundingContextB: getSurroundingContext(db, sc.id, targetParaIdx, targetEvidence),
+                    deterministicReason: `${entityName} is marked "${deadFact.value}" in Ch. ${deadFact.chapter_number ?? 1}, but appears in present-time scene "${sc.title}" (Ch. ${sc.chapter_number}).`,
+                });
             }
-            if (!speakerHit && !actorFactHit && !eventHit && !castParagraphHit) {
-                continue;
+            // 4a. Impossible transition: dead -> alive without resurrection event
+            for (let i = 1; i < statusFacts.length; i++) {
+                const prev = statusFacts[i - 1];
+                const curr = statusFacts[i];
+                if (curr.time_mode && curr.time_mode !== 'present')
+                    continue;
+                if (curr.story_time <= prev.story_time)
+                    continue;
+                const prevNorm = (0, facts_1.normalizeValue)('status', prev.value, registry);
+                const currNorm = (0, facts_1.normalizeValue)('status', curr.value, registry);
+                if (!terminalValues.has(prevNorm) || terminalValues.has(currNorm)) {
+                    continue;
+                }
+                if (terminalPairKeys.has(`${prev.id}::${curr.id}`))
+                    continue;
+                if (hasResurrectionBetween(entityId, entityNames, prev.story_time, curr.story_time, stateChanges, events, registry)) {
+                    continue;
+                }
+                const sig = buildIssueSignature(entityId, 'status', prev.id, curr.id);
+                pushCandidate({
+                    signature: sig,
+                    kind: 'impossible_transition',
+                    entityId,
+                    entityName,
+                    attribute: 'status',
+                    attributeLabel: statusDef?.label || 'Status',
+                    factAId: prev.id,
+                    factBId: curr.id,
+                    valueA: prev.value,
+                    valueB: curr.value,
+                    evidenceA: prev.evidence,
+                    evidenceB: curr.evidence,
+                    sceneAId: prev.scene_id,
+                    sceneBId: curr.scene_id,
+                    chapterA: prev.chapter_number ?? 1,
+                    chapterB: curr.chapter_number ?? 1,
+                    paragraphAId: prev.paragraph_id,
+                    paragraphBId: curr.paragraph_id,
+                    paragraphAIdx: prev.paragraph_idx ?? 1,
+                    paragraphBIdx: curr.paragraph_idx ?? 1,
+                    storyTimeA: prev.story_time,
+                    storyTimeB: curr.story_time,
+                    surroundingContextA: getSurroundingContext(db, prev.scene_id, prev.paragraph_idx, prev.evidence),
+                    surroundingContextB: getSurroundingContext(db, curr.scene_id, curr.paragraph_idx, curr.evidence),
+                    deterministicReason: `Impossible status transition for ${entityName}: "${prev.value}" (Ch. ${prev.chapter_number ?? 1}) -> "${curr.value}" (Ch. ${curr.chapter_number ?? 1}) without a resurrection event.`,
+                });
             }
-            const targetFact = actorFactHit || speakerHit || null;
-            const targetParaId = targetFact?.paragraph_id ||
-                eventHit?.paragraph_id ||
-                castParagraphHit?.id ||
-                null;
-            const targetParaIdx = targetFact?.paragraph_idx ??
-                eventHit?.paragraph_idx ??
-                castParagraphHit?.idx ??
-                1;
-            const targetEvidence = targetFact?.evidence ||
-                eventHit?.title ||
-                entityNames.find((n) => (castParagraphHit?.text || '').toLowerCase().includes(n.toLowerCase())) ||
-                entityName;
-            const idB = targetFact?.id ||
-                `scene:${sc.id}:${targetParaId || 'cast'}`;
-            const sig = buildIssueSignature(entityId, 'status', deadFact.id, idB);
-            if (targetFact) {
-                terminalPairKeys.add(`${deadFact.id}::${targetFact.id}`);
-            }
-            pushCandidate({
-                signature: sig,
-                kind: 'terminal_presence',
-                entityId,
-                entityName,
-                attribute: 'status',
-                attributeLabel: statusDef?.label || 'Status',
-                factAId: deadFact.id,
-                factBId: targetFact?.id ?? null,
-                valueA: deadFact.value,
-                valueB: actorFactHit
-                    ? actorFactHit.value
-                    : speakerHit
-                        ? 'Speaking in scene'
-                        : 'Active in scene',
-                evidenceA: deadFact.evidence,
-                evidenceB: targetEvidence,
-                sceneAId: deadFact.scene_id,
-                sceneBId: sc.id,
-                chapterA: deadFact.chapter_number ?? 1,
-                chapterB: sc.chapter_number,
-                paragraphAId: deadFact.paragraph_id,
-                paragraphBId: targetParaId,
-                paragraphAIdx: deadFact.paragraph_idx ?? 1,
-                paragraphBIdx: targetParaIdx,
-                storyTimeA: deadTime,
-                storyTimeB: sc.story_time,
-                surroundingContextA: getSurroundingContext(db, deadFact.scene_id, deadFact.paragraph_idx, deadFact.evidence),
-                surroundingContextB: getSurroundingContext(db, sc.id, targetParaIdx, targetEvidence),
-                deterministicReason: `${entityName} is marked "${deadFact.value}" in Ch. ${deadFact.chapter_number ?? 1}, but appears in present-time scene "${sc.title}" (Ch. ${sc.chapter_number}).`,
-            });
-        }
-        // 4a. Impossible transition: dead -> alive without resurrection event
-        for (let i = 1; i < statusFacts.length; i++) {
-            const prev = statusFacts[i - 1];
-            const curr = statusFacts[i];
-            if (curr.time_mode && curr.time_mode !== 'present')
-                continue;
-            if (curr.story_time <= prev.story_time)
-                continue;
-            const prevNorm = (0, facts_1.normalizeValue)('status', prev.value, registry);
-            const currNorm = (0, facts_1.normalizeValue)('status', curr.value, registry);
-            if (!terminalValues.has(prevNorm) || terminalValues.has(currNorm)) {
-                continue;
-            }
-            if (terminalPairKeys.has(`${prev.id}::${curr.id}`))
-                continue;
-            if (hasResurrectionBetween(entityId, entityNames, prev.story_time, curr.story_time, stateChanges, events, registry)) {
-                continue;
-            }
-            const sig = buildIssueSignature(entityId, 'status', prev.id, curr.id);
-            pushCandidate({
-                signature: sig,
-                kind: 'impossible_transition',
-                entityId,
-                entityName,
-                attribute: 'status',
-                attributeLabel: statusDef?.label || 'Status',
-                factAId: prev.id,
-                factBId: curr.id,
-                valueA: prev.value,
-                valueB: curr.value,
-                evidenceA: prev.evidence,
-                evidenceB: curr.evidence,
-                sceneAId: prev.scene_id,
-                sceneBId: curr.scene_id,
-                chapterA: prev.chapter_number ?? 1,
-                chapterB: curr.chapter_number ?? 1,
-                paragraphAId: prev.paragraph_id,
-                paragraphBId: curr.paragraph_id,
-                paragraphAIdx: prev.paragraph_idx ?? 1,
-                paragraphBIdx: curr.paragraph_idx ?? 1,
-                storyTimeA: prev.story_time,
-                storyTimeB: curr.story_time,
-                surroundingContextA: getSurroundingContext(db, prev.scene_id, prev.paragraph_idx, prev.evidence),
-                surroundingContextB: getSurroundingContext(db, curr.scene_id, curr.paragraph_idx, curr.evidence),
-                deterministicReason: `Impossible status transition for ${entityName}: "${prev.value}" (Ch. ${prev.chapter_number ?? 1}) -> "${curr.value}" (Ch. ${curr.chapter_number ?? 1}) without a resurrection event.`,
-            });
         }
         // 4b. Impossible location jump without travel event when marked impossible
         const locFacts = entFacts.filter((f) => (0, facts_1.resolveCanonicalAttributeKey)(registry, f.attribute) === 'location');

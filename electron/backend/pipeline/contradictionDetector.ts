@@ -46,6 +46,9 @@ export interface ContradictionCandidate {
   surroundingContextA: string;
   surroundingContextB: string;
   deterministicReason: string;
+  sourceBookId?: string | null;
+  sourceBookTitle?: string | null;
+  sourceBookOrder?: number | null;
 }
 
 interface FactJoinedRow {
@@ -601,8 +604,7 @@ export function generateContradictionCandidates(
     const deadFact = statusFacts.find((f) =>
       terminalValues.has(normalizeValue('status', f.value, registry))
     );
-    if (!deadFact) continue;
-
+    if (deadFact) {
     const deadTime = deadFact.story_time;
 
     // Check every scene strictly after deadTime that is explicitly 'present' mode (not dream/flashback/flashforward/unknown)
@@ -829,6 +831,7 @@ export function generateContradictionCandidates(
         ),
         deterministicReason: `Impossible status transition for ${entityName}: "${prev.value}" (Ch. ${prev.chapter_number ?? 1}) -> "${curr.value}" (Ch. ${curr.chapter_number ?? 1}) without a resurrection event.`,
       });
+    }
     }
 
     // 4b. Impossible location jump without travel event when marked impossible

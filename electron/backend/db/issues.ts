@@ -2,8 +2,12 @@ import crypto from 'crypto';
 import type Database from 'better-sqlite3';
 import type {
   AttributeRegistryConfig,
+  BookPrecisionFeedback,
   CanonConflict,
+  ConflictResolutionAction,
+  ConflictRuleKind,
   ConflictSeverity,
+  IntentionalReason,
   VerificationVerdict,
 } from '../../../src/types/studio';
 import { DEFAULT_ATTRIBUTE_REGISTRY, upsertFact } from '../facts';
@@ -52,6 +56,14 @@ export function getIssuesFromDb(db: Database.Database): CanonConflict[] {
       ...extra,
       id: row.id,
       status: mappedStatus,
+      dbStatus: row.status as CanonConflict['dbStatus'],
+      intentionalKind: (extra.intentionalKind ?? null) as IntentionalReason | null,
+      ruleTriggered: (extra.ruleTriggered ?? (row.kind as ConflictRuleKind) ?? null) as ConflictRuleKind | null,
+      ruleExplanation: extra.ruleExplanation ?? null,
+      reviewedAt: extra.reviewedAt ?? null,
+      sourceBookId: extra.sourceBookId ?? null,
+      sourceBookTitle: extra.sourceBookTitle ?? null,
+      sourceBookOrder: extra.sourceBookOrder ?? null,
       note: row.explanation || extra.note,
       confidence: row.confidence ?? extra.confidence,
       verdict: (row.verdict || extra.verdict || 'true_contradiction') as VerificationVerdict,
@@ -132,11 +144,69 @@ export function autoCloseVanishedIssuesForParagraph(
   return closed;
 }
 
+export function computeTunedThreshold(
+  acceptedCount: number,
+  ignoredCount: number,
+  intentionalCount: number,
+  baseThreshold = 0.8
+): number {
+  const total = acceptedCount + ignoredCount + intentionalCount;
+  if (total < 3) return Number(baseThreshold.toFixed(2));
+  const fpRate = (ignoredCount + intentionalCount) / total;
+  const adjusted = baseThreshold + (fpRate - 0.35) * 0.25;
+  return Number(Math.min(0.94, Math.max(0.65, adjusted)).toFixed(2));
+}
+
+export function getPrecisionFeedbackFromDb(
+  db: Database.Database,
+  defaultThreshold = 0.8
+): BookPrecisionFeedback {
+  try {
+    const row = db
+      .prepare(
+        `SELECT accepted_count, ignored_count, intentional_count, tuned_threshold
+         FROM precision_feedback
+         WHERE id = 1`
+      )
+      .get() as
+      | {
+          accepted_count: number;
+          ignored_count: number;
+          intentional_count: number;
+          tuned_threshold: number;
+        }
+      | undefined;
+
+    if (!row) {
+      return {
+        acceptedCount: 0,
+        ignoredCount: 0,
+        intentionalCount: 0,
+        tunedThreshold: defaultThreshold,
+      };
+    }
+
+    return {
+      acceptedCount: Number(row.accepted_count || 0),
+      ignoredCount: Number(row.ignored_count || 0),
+      intentionalCount: Number(row.intentional_count || 0),
+      tunedThreshold: Number(row.tuned_threshold ?? defaultThreshold),
+    };
+  } catch {
+    return {
+      acceptedCount: 0,
+      ignoredCount: 0,
+      intentionalCount: 0,
+      tunedThreshold: defaultThreshold,
+    };
+  }
+}
+
 export function resolveIssueInDb(
   db: Database.Database,
   params: {
     conflictId: string;
-    resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
+    resolution: ConflictResolutionAction;
     registry?: AttributeRegistryConfig;
   }
 ): CanonConflict[] {
@@ -156,11 +226,53 @@ export function resolveIssueInDb(
     extra = {};
   }
 
+  const nowIso = new Date().toISOString();
+  const wasOpen = row.status === 'open';
+
+  const recordFeedback = (
+    bucket: 'accepted' | 'ignored' | 'intentional'
+  ): void => {
+    if (!wasOpen) return;
+    try {
+      const current = getPrecisionFeedbackFromDb(db);
+      const nextAccepted =
+        current.acceptedCount + (bucket === 'accepted' ? 1 : 0);
+      const nextIgnored =
+        current.ignoredCount + (bucket === 'ignored' ? 1 : 0);
+      const nextIntentional =
+        current.intentionalCount + (bucket === 'intentional' ? 1 : 0);
+      const tuned = computeTunedThreshold(
+        nextAccepted,
+        nextIgnored,
+        nextIntentional
+      );
+      db.prepare(
+        `INSERT INTO precision_feedback (
+          id, accepted_count, ignored_count, intentional_count, tuned_threshold, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          accepted_count = excluded.accepted_count,
+          ignored_count = excluded.ignored_count,
+          intentional_count = excluded.intentional_count,
+          tuned_threshold = excluded.tuned_threshold,
+          updated_at = excluded.updated_at`
+      ).run(nextAccepted, nextIgnored, nextIntentional, tuned, nowIso);
+    } catch {
+      // Ignore if called against un-migrated fixture
+    }
+  };
+
   const tx = db.transaction(() => {
     const sig: string | null = row.issue_signature || extra.issueSignature || null;
 
     if (params.resolution === 'fix-text' || params.resolution === 'dismiss-maybe') {
-      db.prepare(`UPDATE issues SET status = 'resolved' WHERE id = ?`).run(
+      const updatedExtra: Partial<CanonConflict> = {
+        ...extra,
+        status: 'resolved',
+        reviewedAt: nowIso,
+      };
+      db.prepare(`UPDATE issues SET status = 'resolved', extra_json = ? WHERE id = ?`).run(
+        JSON.stringify(updatedExtra),
         params.conflictId
       );
       if (sig && params.resolution === 'dismiss-maybe') {
@@ -168,13 +280,25 @@ export function resolveIssueInDb(
           `INSERT OR REPLACE INTO decisions (issue_signature, decision) VALUES (?, 'ignored')`
         ).run(sig);
       }
+      recordFeedback(
+        params.resolution === 'fix-text' ? 'accepted' : 'ignored'
+      );
       return;
     }
 
-    if (params.resolution === 'ignore' || params.resolution === 'disguise') {
+    if (
+      params.resolution === 'ignore' ||
+      params.resolution === 'disguise' ||
+      params.resolution === 'flashback' ||
+      params.resolution === 'unreliable_narrator'
+    ) {
+      const intentionalKind: IntentionalReason | null =
+        params.resolution === 'ignore' ? null : params.resolution;
       const updatedExtra: Partial<CanonConflict> = {
         ...extra,
         status: 'disguise',
+        intentionalKind,
+        reviewedAt: nowIso,
       };
       db.prepare(
         `UPDATE issues SET status = 'ignored', extra_json = ? WHERE id = ?`
@@ -184,6 +308,7 @@ export function resolveIssueInDb(
           `INSERT OR REPLACE INTO decisions (issue_signature, decision) VALUES (?, 'ignored')`
         ).run(sig);
       }
+      recordFeedback(intentionalKind ? 'intentional' : 'ignored');
       return;
     }
 
@@ -196,6 +321,7 @@ export function resolveIssueInDb(
       const updatedExtra: Partial<CanonConflict> = {
         ...extra,
         status: 'resolved',
+        reviewedAt: nowIso,
         note,
       };
 
@@ -208,6 +334,8 @@ export function resolveIssueInDb(
           `INSERT OR REPLACE INTO decisions (issue_signature, decision) VALUES (?, 'accepted_as_canon')`
         ).run(sig);
       }
+
+      recordFeedback('accepted');
 
       if (entityId && attribute && proposedValue) {
         const sceneRow = extra.sceneId

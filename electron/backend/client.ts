@@ -3,35 +3,52 @@ import { Worker } from 'worker_threads';
 import type {
   AskStoryStreamChunk,
   AttributeRegistryConfig,
+  BookBackupInfo,
+  BookIntegrityReport,
+  BookPrecisionFeedback,
   BookRecord,
+  BookScanEstimate,
+  BookScanProgress,
+  BulkEntityReviewInput,
   CanonConflict,
+  CommitImportInput,
+  ConflictResolutionAction,
   CreateBookInput,
   DerivedRelationshipGraph,
   DetectedLocalProvider,
+  DiagnosticsReport,
   EntityDossier,
+  EntityReviewBundle,
   EntityStateSnapshot,
   ExportBookResult,
   ExportFormat,
   GlobalSettings,
+  ImportProgressEvent,
   JobQueueSnapshot,
   LanguageToolStatus,
   LibraryIndex,
   LoreQAEntry,
   LoreQueryScope,
+  ManuscriptImportPreview,
   ModelInfo,
   ModelRole,
   ModelsSettingsState,
   OllamaPullProgress,
   OnboardingExtractionTestResult,
+  PrivacyStatusReport,
   ProjectDeltaPayload,
   ProjectPayload,
   ProviderConfigInput,
   ProviderHealth,
+  RebuildProgressEvent,
   RoleAssignment,
   RoleTestResult,
+  ScanMode,
   SceneItem,
   SceneTimeMode,
   SceneTimeSuggestion,
+  SeriesRecord,
+  SeriesSharedCanon,
   SpellingIssue,
   StoryTimeAnchor,
   StoryTimeOrderItem,
@@ -61,6 +78,14 @@ const STREAMING_OR_LONG_METHODS = new Set<WorkerMethod>([
   'aiAskLore',
   'modelsPullOllamaModel',
   'writingRecheckScene',
+  'libraryParseManuscriptFile',
+  'libraryParseManuscriptText',
+  'libraryCommitImportedBook',
+  'libraryCreateBackup',
+  'libraryRestoreBackup',
+  'libraryImportBookPackage',
+  'exportBook',
+  'openBook',
   'shutdown',
 ]);
 
@@ -75,6 +100,9 @@ export class BackendClient {
   private nextId = 1;
   private disposed = false;
   private restartAttempts = 0;
+  private totalRestarts = 0;
+  private lastRestartAt: string | null = null;
+  private lastRestartReason: string | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private healthyResetTimer: ReturnType<typeof setTimeout> | null = null;
   private secrets: Record<string, string> = {};
@@ -106,6 +134,9 @@ export class BackendClient {
   private writingIssuesListeners = new Set<
     (payload: { bookId: string; sceneId: string; issues: SpellingIssue[] }) => void
   >();
+  private importProgressListeners = new Set<(ev: ImportProgressEvent) => void>();
+  private rebuildProgressListeners = new Set<(ev: RebuildProgressEvent) => void>();
+  private scanProgressListeners = new Set<(ev: BookScanProgress) => void>();
   private workerStatusListeners = new Set<(status: WorkerStatusEvent) => void>();
 
   constructor(
@@ -159,6 +190,12 @@ export class BackendClient {
           this.askStoryStreamListeners.forEach((cb) => cb(msg.payload));
         } else if (msg.channel === 'writing:issuesChanged') {
           this.writingIssuesListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'library:importProgress') {
+          this.importProgressListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'jobs:rebuildProgress') {
+          this.rebuildProgressListeners.forEach((cb) => cb(msg.payload));
+        } else if (msg.channel === 'jobs:scanProgress') {
+          this.scanProgressListeners.forEach((cb) => cb(msg.payload));
         }
         return;
       }
@@ -197,6 +234,9 @@ export class BackendClient {
       }
 
       this.restartAttempts += 1;
+      this.totalRestarts += 1;
+      this.lastRestartAt = new Date().toISOString();
+      this.lastRestartReason = reason;
       const attempt = this.restartAttempts;
       const delayMs = Math.min(
         16_000,
@@ -373,6 +413,27 @@ export class BackendClient {
     };
   }
 
+  onImportProgress(cb: (ev: ImportProgressEvent) => void): () => void {
+    this.importProgressListeners.add(cb);
+    return () => {
+      this.importProgressListeners.delete(cb);
+    };
+  }
+
+  onRebuildProgress(cb: (ev: RebuildProgressEvent) => void): () => void {
+    this.rebuildProgressListeners.add(cb);
+    return () => {
+      this.rebuildProgressListeners.delete(cb);
+    };
+  }
+
+  onScanProgress(cb: (ev: BookScanProgress) => void): () => void {
+    this.scanProgressListeners.add(cb);
+    return () => {
+      this.scanProgressListeners.delete(cb);
+    };
+  }
+
   setSecrets(
     secrets: Record<string, string>,
     keychainAvailable = true
@@ -430,6 +491,66 @@ export class BackendClient {
     return this.call<ExportBookResult>('exportBook', bookId, format);
   }
 
+  libraryCheckBookIntegrity(bookId: string): Promise<BookIntegrityReport> {
+    return this.call<BookIntegrityReport>('libraryCheckBookIntegrity', bookId);
+  }
+
+  libraryListBackups(bookId: string): Promise<BookBackupInfo[]> {
+    return this.call<BookBackupInfo[]>('libraryListBackups', bookId);
+  }
+
+  libraryCreateBackup(bookId: string): Promise<BookBackupInfo | null> {
+    return this.call<BookBackupInfo | null>('libraryCreateBackup', bookId);
+  }
+
+  libraryRestoreBackup(
+    bookId: string,
+    filename: string
+  ): Promise<BookRecord | null> {
+    return this.call<BookRecord | null>('libraryRestoreBackup', bookId, filename);
+  }
+
+  libraryImportBookPackage(filePath: string): Promise<BookRecord> {
+    return this.call<BookRecord>('libraryImportBookPackage', filePath).then(
+      (b) => {
+        if (b?.id) this.activeBookIds.add(b.id);
+        return b;
+      }
+    );
+  }
+
+  libraryParseManuscriptFile(
+    filePath: string,
+    jobId?: string
+  ): Promise<ManuscriptImportPreview> {
+    return this.call<ManuscriptImportPreview>(
+      'libraryParseManuscriptFile',
+      filePath,
+      jobId
+    );
+  }
+
+  libraryParseManuscriptText(input: {
+    kind: 'md' | 'txt' | 'paste';
+    title?: string;
+    text: string;
+    jobId?: string;
+  }): Promise<ManuscriptImportPreview> {
+    return this.call<ManuscriptImportPreview>('libraryParseManuscriptText', input);
+  }
+
+  libraryCommitImportedBook(
+    input: CommitImportInput,
+    jobId?: string
+  ): Promise<BookRecord> {
+    return this.call<BookRecord>('libraryCommitImportedBook', input, jobId).then(
+      (b) => {
+        if (b?.id) this.activeBookIds.add(b.id);
+        return b;
+      }
+    );
+  }
+
   seedSampleBook(): Promise<BookRecord> {
     return this.call<BookRecord>('seedSampleBook');
   }
@@ -464,6 +585,19 @@ export class BackendClient {
 
   modelsSetLocalOnly(localOnly: boolean): Promise<ModelsSettingsState> {
     return this.call<ModelsSettingsState>('modelsSetLocalOnly', localOnly);
+  }
+
+  modelsSetBlockAllNetwork(
+    blockAllNetwork: boolean
+  ): Promise<ModelsSettingsState> {
+    return this.call<ModelsSettingsState>(
+      'modelsSetBlockAllNetwork',
+      blockAllNetwork
+    );
+  }
+
+  modelsGetPrivacyReport(): Promise<PrivacyStatusReport> {
+    return this.call<PrivacyStatusReport>('modelsGetPrivacyReport');
   }
 
   modelsSetTrustedLanHosts(hosts: string[]): Promise<ModelsSettingsState> {
@@ -543,6 +677,54 @@ export class BackendClient {
     return this.call<JobQueueSnapshot>('jobsRescanBook', bookId);
   }
 
+  jobsRebuildAnalysis(bookId: string): Promise<RebuildProgressEvent> {
+    return this.call<RebuildProgressEvent>('jobsRebuildAnalysis', bookId);
+  }
+
+  jobsCancelRebuildAnalysis(bookId: string): Promise<RebuildProgressEvent> {
+    return this.call<RebuildProgressEvent>('jobsCancelRebuildAnalysis', bookId);
+  }
+
+  jobsResumeRebuildAnalysis(bookId: string): Promise<RebuildProgressEvent> {
+    return this.call<RebuildProgressEvent>('jobsResumeRebuildAnalysis', bookId);
+  }
+
+  jobsGetRebuildProgress(bookId: string): Promise<RebuildProgressEvent> {
+    return this.call<RebuildProgressEvent>('jobsGetRebuildProgress', bookId);
+  }
+
+  jobsGetBookScanEstimate(bookId: string): Promise<BookScanEstimate> {
+    return this.call<BookScanEstimate>('jobsGetBookScanEstimate', bookId);
+  }
+
+  jobsStartBookScan(
+    bookId: string,
+    mode: ScanMode,
+    opts?: { reviewEntitiesBeforeChecks?: boolean }
+  ): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsStartBookScan', bookId, mode, opts);
+  }
+
+  jobsPauseBookScan(bookId: string): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsPauseBookScan', bookId);
+  }
+
+  jobsResumeBookScan(bookId: string): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsResumeBookScan', bookId);
+  }
+
+  jobsCancelBookScan(bookId: string): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsCancelBookScan', bookId);
+  }
+
+  jobsGetBookScanProgress(bookId: string): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsGetBookScanProgress', bookId);
+  }
+
+  jobsFinishEntityReview(bookId: string): Promise<BookScanProgress> {
+    return this.call<BookScanProgress>('jobsFinishEntityReview', bookId);
+  }
+
   jobsGetStatus(bookId: string): Promise<JobQueueSnapshot> {
     return this.call<JobQueueSnapshot>('jobsGetStatus', bookId);
   }
@@ -581,6 +763,21 @@ export class BackendClient {
 
   entitiesGetSuggested(bookId: string): Promise<SuggestedEntity[]> {
     return this.call<SuggestedEntity[]>('entitiesGetSuggested', bookId);
+  }
+
+  entitiesGetReviewBundle(bookId: string): Promise<EntityReviewBundle> {
+    return this.call<EntityReviewBundle>('entitiesGetReviewBundle', bookId);
+  }
+
+  entitiesBulkResolveSuggested(
+    bookId: string,
+    input: BulkEntityReviewInput
+  ): Promise<EntityReviewBundle> {
+    return this.call<EntityReviewBundle>(
+      'entitiesBulkResolveSuggested',
+      bookId,
+      input
+    );
   }
 
   entitiesConfirmSuggested(
@@ -661,6 +858,10 @@ export class BackendClient {
     return this.call<CanonConflict[]>('canonGetIssues', bookId);
   }
 
+  canonGetPrecisionFeedback(bookId: string): Promise<BookPrecisionFeedback> {
+    return this.call<BookPrecisionFeedback>('canonGetPrecisionFeedback', bookId);
+  }
+
   canonUpdateState(payload: {
     bookId?: string;
     entityId: string;
@@ -679,12 +880,52 @@ export class BackendClient {
   canonResolveConflict(payload: {
     bookId?: string;
     conflictId: string;
-    resolution: 'update-canon' | 'fix-text' | 'disguise' | 'ignore' | 'dismiss-maybe';
-  }): Promise<{ ok: boolean; issues?: CanonConflict[] }> {
-    return this.call<{ ok: boolean; issues?: CanonConflict[] }>(
-      'canonResolveConflict',
-      payload
-    );
+    resolution: ConflictResolutionAction;
+  }): Promise<{
+    ok: boolean;
+    issues?: CanonConflict[];
+    precisionFeedback?: BookPrecisionFeedback;
+  }> {
+    return this.call<{
+      ok: boolean;
+      issues?: CanonConflict[];
+      precisionFeedback?: BookPrecisionFeedback;
+    }>('canonResolveConflict', payload);
+  }
+
+  seriesList(): Promise<SeriesRecord[]> {
+    return this.call<SeriesRecord[]>('seriesList');
+  }
+
+  seriesCreate(input: {
+    name: string;
+    description?: string;
+    bookIds?: string[];
+  }): Promise<SeriesRecord> {
+    return this.call<SeriesRecord>('seriesCreate', input);
+  }
+
+  seriesUpdate(
+    seriesId: string,
+    patch: { name?: string; description?: string; bookIds?: string[] }
+  ): Promise<SeriesRecord | null> {
+    return this.call<SeriesRecord | null>('seriesUpdate', seriesId, patch);
+  }
+
+  seriesDelete(seriesId: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('seriesDelete', seriesId);
+  }
+
+  seriesAssignBook(
+    bookId: string,
+    seriesId: string | null,
+    order?: number
+  ): Promise<LibraryIndex> {
+    return this.call<LibraryIndex>('seriesAssignBook', bookId, seriesId, order);
+  }
+
+  seriesGetSharedCanon(seriesId: string): Promise<SeriesSharedCanon | null> {
+    return this.call<SeriesSharedCanon | null>('seriesGetSharedCanon', seriesId);
   }
 
   timelineQueryEvents(
@@ -827,6 +1068,23 @@ export class BackendClient {
 
   writingGetLanguageToolStatus(): Promise<LanguageToolStatus> {
     return this.call<LanguageToolStatus>('writingGetLanguageToolStatus');
+  }
+
+  async diagnosticsGetReport(bookId?: string | null): Promise<DiagnosticsReport> {
+    const workerReport = await this.call<DiagnosticsReport>(
+      'diagnosticsGetReport',
+      bookId ?? null
+    );
+    return {
+      ...workerReport,
+      workerState: {
+        alive: this.workerAlive,
+        totalRestarts: this.totalRestarts,
+        consecutiveAttempts: this.restartAttempts,
+        lastRestartAt: this.lastRestartAt,
+        lastRestartReason: this.lastRestartReason,
+      },
+    };
   }
 
   async dispose(): Promise<void> {

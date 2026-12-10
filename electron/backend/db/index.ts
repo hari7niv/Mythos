@@ -1,5 +1,12 @@
 export { openBookDatabase } from './connection';
-export { MIGRATIONS, runMigrations, type Migration } from './schema';
+export {
+  LATEST_SCHEMA_VERSION,
+  MIGRATIONS,
+  checkBookIntegrityOnDisk,
+  runMigrations,
+  type Migration,
+  type RawIntegrityResult,
+} from './schema';
 export {
   deleteParagraphWithCascade,
   diffAndSyncSceneParagraphs,
@@ -13,11 +20,16 @@ export {
 } from './paragraphs';
 export {
   autoCloseVanishedIssuesForParagraph,
+  computeTunedThreshold,
   getIssuesFromDb,
+  getPrecisionFeedbackFromDb,
   resolveIssueInDb,
 } from './issues';
 export {
+  bulkResolveSuggestedEntitiesInDb,
+  computeEntityMergeSuggestions,
   confirmSuggestedEntityInDb,
+  getEntityReviewBundleFromDb,
   getSuggestedEntitiesFromDb,
   ignoreSuggestedEntityInDb,
   mergeSuggestedEntityInDb,
@@ -47,6 +59,7 @@ export {
   upsertFact,
   type UpsertFactResult,
 } from '../facts';
+export { SeriesStore } from './series';
 export {
   SqliteBookRepository,
   buildEmptyBookRecord,

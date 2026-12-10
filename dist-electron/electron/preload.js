@@ -17,6 +17,21 @@ const electronAPI = {
         deleteBook: (bookId) => electron_1.ipcRenderer.invoke('library:deleteBook', bookId),
         duplicateBook: (bookId) => electron_1.ipcRenderer.invoke('library:duplicateBook', bookId),
         exportBook: (bookId, format) => electron_1.ipcRenderer.invoke('library:exportBook', bookId, format),
+        pickAndParseManuscript: (opts) => electron_1.ipcRenderer.invoke('library:pickAndParseManuscript', opts),
+        parseManuscriptText: (input) => electron_1.ipcRenderer.invoke('library:parseManuscriptText', input),
+        commitImportedBook: (input, jobId) => electron_1.ipcRenderer.invoke('library:commitImportedBook', input, jobId),
+        onImportProgress: (cb) => {
+            const listener = (_event, ev) => cb(ev);
+            electron_1.ipcRenderer.on('library:importProgress', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('library:importProgress', listener);
+            };
+        },
+        checkBookIntegrity: (bookId) => electron_1.ipcRenderer.invoke('library:checkBookIntegrity', bookId),
+        listBackups: (bookId) => electron_1.ipcRenderer.invoke('library:listBackups', bookId),
+        createBackup: (bookId) => electron_1.ipcRenderer.invoke('library:createBackup', bookId),
+        restoreBackup: (bookId, filename) => electron_1.ipcRenderer.invoke('library:restoreBackup', bookId, filename),
+        pickAndImportBookPackage: () => electron_1.ipcRenderer.invoke('library:pickAndImportBookPackage'),
         seedSampleBook: () => electron_1.ipcRenderer.invoke('library:seedSampleBook'),
         getSettings: () => electron_1.ipcRenderer.invoke('library:getSettings'),
         saveSettings: (settings) => electron_1.ipcRenderer.invoke('library:saveSettings', settings),
@@ -30,6 +45,8 @@ const electronAPI = {
         saveProvider: (input) => electron_1.ipcRenderer.invoke('models:saveProvider', input),
         deleteProvider: (providerId) => electron_1.ipcRenderer.invoke('models:deleteProvider', providerId),
         setLocalOnly: (localOnly) => electron_1.ipcRenderer.invoke('models:setLocalOnly', localOnly),
+        setBlockAllNetwork: (blockAllNetwork) => electron_1.ipcRenderer.invoke('models:setBlockAllNetwork', blockAllNetwork),
+        getPrivacyReport: () => electron_1.ipcRenderer.invoke('models:getPrivacyReport'),
         setTrustedLanHosts: (hosts) => electron_1.ipcRenderer.invoke('models:setTrustedLanHosts', hosts),
         setOnboardingCompleted: (completed) => electron_1.ipcRenderer.invoke('models:setOnboardingCompleted', completed),
         assignRole: (role, assignment) => electron_1.ipcRenderer.invoke('models:assignRole', role, assignment),
@@ -52,6 +69,31 @@ const electronAPI = {
         syncParagraphs: (payload) => electron_1.ipcRenderer.invoke('jobs:syncParagraphs', payload),
         rescanChapter: (bookId, chapterNumber) => electron_1.ipcRenderer.invoke('jobs:rescanChapter', bookId, chapterNumber),
         rescanBook: (bookId) => electron_1.ipcRenderer.invoke('jobs:rescanBook', bookId),
+        getBookScanEstimate: (bookId) => electron_1.ipcRenderer.invoke('jobs:getBookScanEstimate', bookId),
+        startBookScan: (bookId, mode, opts) => electron_1.ipcRenderer.invoke('jobs:startBookScan', bookId, mode, opts),
+        pauseBookScan: (bookId) => electron_1.ipcRenderer.invoke('jobs:pauseBookScan', bookId),
+        resumeBookScan: (bookId) => electron_1.ipcRenderer.invoke('jobs:resumeBookScan', bookId),
+        cancelBookScan: (bookId) => electron_1.ipcRenderer.invoke('jobs:cancelBookScan', bookId),
+        getBookScanProgress: (bookId) => electron_1.ipcRenderer.invoke('jobs:getBookScanProgress', bookId),
+        finishEntityReview: (bookId) => electron_1.ipcRenderer.invoke('jobs:finishEntityReview', bookId),
+        onScanProgress: (cb) => {
+            const listener = (_event, ev) => cb(ev);
+            electron_1.ipcRenderer.on('jobs:scanProgress', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('jobs:scanProgress', listener);
+            };
+        },
+        rebuildAnalysis: (bookId) => electron_1.ipcRenderer.invoke('jobs:rebuildAnalysis', bookId),
+        cancelRebuildAnalysis: (bookId) => electron_1.ipcRenderer.invoke('jobs:cancelRebuildAnalysis', bookId),
+        resumeRebuildAnalysis: (bookId) => electron_1.ipcRenderer.invoke('jobs:resumeRebuildAnalysis', bookId),
+        getRebuildProgress: (bookId) => electron_1.ipcRenderer.invoke('jobs:getRebuildProgress', bookId),
+        onRebuildProgress: (cb) => {
+            const listener = (_event, ev) => cb(ev);
+            electron_1.ipcRenderer.on('jobs:rebuildProgress', listener);
+            return () => {
+                electron_1.ipcRenderer.removeListener('jobs:rebuildProgress', listener);
+            };
+        },
         flushChapterSummary: (bookId, chapterNumber) => electron_1.ipcRenderer.invoke('jobs:flushChapterSummary', bookId, chapterNumber),
         getStatus: (bookId) => electron_1.ipcRenderer.invoke('jobs:getStatus', bookId),
         onStatusChanged: (cb) => {
@@ -76,6 +118,8 @@ const electronAPI = {
     },
     entities: {
         getSuggested: (bookId) => electron_1.ipcRenderer.invoke('entities:getSuggested', bookId),
+        getReviewBundle: (bookId) => electron_1.ipcRenderer.invoke('entities:getReviewBundle', bookId),
+        bulkResolveSuggested: (bookId, input) => electron_1.ipcRenderer.invoke('entities:bulkResolveSuggested', bookId, input),
         confirmSuggested: (bookId, entityId) => electron_1.ipcRenderer.invoke('entities:confirmSuggested', bookId, entityId),
         mergeSuggested: (bookId, suggestedId, targetEntityId) => electron_1.ipcRenderer.invoke('entities:mergeSuggested', bookId, suggestedId, targetEntityId),
         ignoreSuggested: (bookId, entityId) => electron_1.ipcRenderer.invoke('entities:ignoreSuggested', bookId, entityId),
@@ -97,6 +141,7 @@ const electronAPI = {
     },
     canon: {
         getIssues: (bookId) => electron_1.ipcRenderer.invoke('canon:getIssues', bookId),
+        getPrecisionFeedback: (bookId) => electron_1.ipcRenderer.invoke('canon:getPrecisionFeedback', bookId),
         updateState: (payload) => electron_1.ipcRenderer.invoke('canon:updateState', payload),
         resolveConflict: (payload) => electron_1.ipcRenderer.invoke('canon:resolveConflict', payload),
         onIssuesChanged: (cb) => {
@@ -106,6 +151,14 @@ const electronAPI = {
                 electron_1.ipcRenderer.removeListener('issues:changed', listener);
             };
         },
+    },
+    series: {
+        list: () => electron_1.ipcRenderer.invoke('series:list'),
+        create: (input) => electron_1.ipcRenderer.invoke('series:create', input),
+        update: (seriesId, patch) => electron_1.ipcRenderer.invoke('series:update', seriesId, patch),
+        delete: (seriesId) => electron_1.ipcRenderer.invoke('series:delete', seriesId),
+        assignBook: (bookId, seriesId, order) => electron_1.ipcRenderer.invoke('series:assignBook', bookId, seriesId, order),
+        getSharedCanon: (seriesId) => electron_1.ipcRenderer.invoke('series:getSharedCanon', seriesId),
     },
     timeline: {
         queryEvents: (bookId, filter) => electron_1.ipcRenderer.invoke('timeline:queryEvents', bookId, filter),
@@ -149,6 +202,9 @@ const electronAPI = {
                 electron_1.ipcRenderer.removeListener('worker:status', listener);
             };
         },
+    },
+    diagnostics: {
+        getReport: (bookId) => electron_1.ipcRenderer.invoke('diagnostics:getReport', bookId ?? null),
     },
     ai: {
         askLore: (query, scope) => ipcMainFallback(query, scope),

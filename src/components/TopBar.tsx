@@ -14,15 +14,23 @@ import type { ThemeMode, ViewTab } from '@/types/studio';
 interface TopBarProps {
   onOpenTypography?: () => void;
   onOpenModels?: () => void;
+  onOpenPrivacy?: () => void;
+  onOpenDiagnostics?: () => void;
   onOpenAttributes?: () => void;
   onOpenWritingSettings?: () => void;
+  onOpenBookSafety?: () => void;
+  onOpenScanBook?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   onOpenTypography,
   onOpenModels,
+  onOpenPrivacy,
+  onOpenDiagnostics,
   onOpenAttributes,
   onOpenWritingSettings,
+  onOpenBookSafety,
+  onOpenScanBook,
 }) => {
   const {
     screen,
@@ -41,9 +49,12 @@ export const TopBar: React.FC<TopBarProps> = ({
     toggleLoreDrawer,
     setCommandPaletteOpen,
     bookTitle,
+    currentBookId,
+    exportBook,
     scrubChapter,
     totalChapters,
     setScrubChapter,
+    conflicts,
   } = useStudioStore();
 
   const [platform, setPlatform] = useState<string>('win32');
@@ -76,7 +87,11 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'write', label: 'Write', shortcut: '1' },
     { id: 'timeline', label: 'Timeline', shortcut: '2' },
     { id: 'graph', label: 'Characters', shortcut: '3' },
+    { id: 'inbox', label: 'Inbox', shortcut: '4' },
   ];
+  const openIssueCount = conflicts.filter((c) =>
+    c.dbStatus ? c.dbStatus === 'open' : c.status === 'contradiction'
+  ).length;
 
   const themeLabels: Record<ThemeMode, string> = {
     paper: 'Light',
@@ -133,6 +148,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                 }`}
               >
                 {tab.label}
+                {tab.id === 'inbox' && openIssueCount > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-warning/15 text-warning text-[10px] tabular-nums">
+                    {openIssueCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -258,6 +278,71 @@ export const TopBar: React.FC<TopBarProps> = ({
                   )}
 
                   <div className="my-1 border-t border-border" />
+
+                  {currentBookId && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void exportBook(currentBookId, 'docx');
+                          setMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                      >
+                        <span>Export manuscript</span>
+                        <span className="text-xs text-text-muted">.docx</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void exportBook(currentBookId, 'markdown');
+                          setMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                      >
+                        <span>Export Markdown</span>
+                        <span className="text-xs text-text-muted">.md</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void exportBook(currentBookId, 'mythos');
+                          setMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                      >
+                        <span>Export backup copy</span>
+                        <span className="text-xs text-text-muted">.mythos</span>
+                      </button>
+                      {onOpenBookSafety && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenBookSafety();
+                            setMenuOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                        >
+                          <span>Backups &amp; rebuild</span>
+                          <span className="text-xs text-text-muted">Restore / re-scan</span>
+                        </button>
+                      )}
+                      {onOpenScanBook && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenScanBook();
+                            setMenuOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                        >
+                          <span>Scan whole book…</span>
+                          <span className="text-xs text-text-muted">Quick or full</span>
+                        </button>
+                      )}
+                      <div className="my-1 border-t border-border" />
+                    </>
+                  )}
                 </>
               )}
 
@@ -272,6 +357,34 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <span>Models</span>
                   <span className="text-xs text-text-muted">Providers & roles</span>
+                </button>
+              )}
+
+              {onOpenPrivacy && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenPrivacy();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                >
+                  <span>Privacy</span>
+                  <span className="text-xs text-text-muted">Hosts &amp; network lock</span>
+                </button>
+              )}
+
+              {onOpenDiagnostics && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenDiagnostics();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-control text-sm text-text hover:bg-surface transition-colors duration-ui"
+                >
+                  <span>Diagnostics</span>
+                  <span className="text-xs text-text-muted">Health, logs &amp; DB</span>
                 </button>
               )}
 
